@@ -22,7 +22,7 @@ jobs:
         run: pip install -r requirements-dev.txt
 
       - name: Lint (ruff)
-        run: ruff check producer consumer powerbi tests
+        run: ruff check producer consumer powerbi tests scripts
 
       - name: Run tests
         run: pytest tests -v

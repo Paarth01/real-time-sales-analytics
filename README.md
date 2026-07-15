@@ -17,7 +17,7 @@ A streaming analytics pipeline that ingests synthetic retail sales transactions 
                            + optional Streaming Dataset via REST API]
 ```
 
-See `docs/architecture.md` for a Mermaid diagram (renders directly on GitHub).
+See `docs/architecture.md` for a Mermaid diagram (renders directly on GitHub), and `docs/schema.md` for the ER diagram and per-view/index notes.
 
 ## Stack
 
@@ -37,6 +37,13 @@ To confirm data is flowing:
 ```bash
 docker exec -it sales-postgres psql -U sales -d sales_analytics -c "SELECT count(*) FROM raw_sales;"
 docker exec -it sales-postgres psql -U sales -d sales_analytics -c "SELECT * FROM sales_kpis_1min ORDER BY window_start DESC LIMIT 5;"
+```
+
+Or run the automated smoke test, which checks tables exist, `raw_sales` is actively growing, and `sales_kpis_1min` has valid recent windows — a clearer signal than "the containers are up" before you demo or screen-share:
+
+```bash
+pip install -r requirements-dev.txt --break-system-packages   # if not already installed
+python scripts/smoke_test.py --timeout 30
 ```
 
 ## Environment Variables
@@ -86,5 +93,6 @@ real-time-sales-analytics/
 ├── db/                  # schema + migrations
 ├── powerbi/             # optional streaming-dataset push script
 ├── tests/               # pytest unit tests
-└── docs/                # architecture diagram
+├── scripts/             # smoke_test.py — verifies the live stack end to end
+└── docs/                # architecture + schema diagrams
 ```
