@@ -1,0 +1,90 @@
+# Real-Time Sales Analytics Pipeline
+
+A streaming analytics pipeline that ingests synthetic retail sales transactions through Apache Kafka, aggregates them into rolling KPI windows with a Python consumer, persists raw and aggregated data in PostgreSQL, and visualizes live KPIs in Power BI.
+
+```
+[Sales Event Generator] --> [Kafka Topic: sales_transactions]
+                                      |
+                                      v
+                    [Kafka Consumer / Stream Processor (Python)]
+                          |                        |
+                          v                        v
+                [PostgreSQL: raw_sales]   [PostgreSQL: agg tables /
+                                             materialized views]
+                                      |
+                                      v
+                          [Power BI: DirectQuery/Import
+                           + optional Streaming Dataset via REST API]
+```
+
+See `docs/architecture.md` for a Mermaid diagram (renders directly on GitHub).
+
+## Stack
+
+Python 3.11, Apache Kafka (Confluent images), PostgreSQL 16, Docker Compose, Power BI.
+
+## Quickstart
+
+```bash
+cp .env.example .env
+docker-compose up --build
+```
+
+This brings up, in order (via healthchecks): `zookeeper` → `kafka` → `postgres` (auto-applies `db/init.sql`) → `producer` (starts emitting events) → `consumer` (starts aggregating). `pgadmin` is optional and available at `http://localhost:5050`.
+
+To confirm data is flowing:
+
+```bash
+docker exec -it sales-postgres psql -U sales -d sales_analytics -c "SELECT count(*) FROM raw_sales;"
+docker exec -it sales-postgres psql -U sales -d sales_analytics -c "SELECT * FROM sales_kpis_1min ORDER BY window_start DESC LIMIT 5;"
+```
+
+## Environment Variables
+
+All connection strings and topic names are externalized — see `.env.example`. Nothing is hardcoded in application code; both `producer` and `consumer` read config exclusively from environment variables (with sane local defaults for solo development outside Docker).
+
+## Power BI Connection Steps
+
+**Option A — DirectQuery / scheduled refresh (implemented):**
+1. Open Power BI Desktop → Get Data → PostgreSQL database.
+2. Server: `localhost:5432` (or your host), Database: `sales_analytics`.
+3. Choose **DirectQuery** for near-live refresh, or Import with a 1–5 min scheduled refresh.
+4. Pull in the views `revenue_by_region_live`, `top_products_today`, `hourly_revenue_trend`, and table `sales_kpis_1min`.
+5. Build visuals: KPI cards (SUM(revenue), SUM(orders), AOV), a line chart on `hourly_revenue_trend`, a map/bar on `revenue_by_region_live`, a table on `top_products_today`.
+
+**Option B — Push (Streaming Dataset, extension):**
+`powerbi/push_to_powerbi.py` polls `sales_kpis_1min` for new rows and pushes them to a Power BI **Streaming Dataset** via REST API for a tile that updates without manual refresh. Requires a Power BI Pro account, an Azure AD app registration, and a Push/Streaming dataset created in a Power BI workspace. See the script header for the exact setup steps and required env vars (`POWERBI_PUSH_URL`, or `AZURE_TENANT_ID`/`AZURE_CLIENT_ID`/`AZURE_CLIENT_SECRET`/`POWERBI_GROUP_ID`/`POWERBI_DATASET_ID` for the REST-auth flow).
+
+## Design Decisions
+
+**Kafka over a simpler queue (e.g., Redis Streams, RabbitMQ).** The brief specifically simulates a retail event stream at scale with multiple independent consumers in mind (raw persistence + windowed aggregation could just as easily be split into two consumer groups). Kafka's partitioned log and consumer-group model is the standard for this pattern and is what the target job postings (data engineering / backend) actually list, so it's the more representative choice for a portfolio piece even though it's heavier to operate than a queue.
+
+**Window sizes (1-min and 5-min tumbling).** 1-minute windows give a dashboard tile that feels "live" without excessive write amplification to Postgres; 5-minute windows smooth noise for trend charts. Both are tumbling (non-overlapping) rather than sliding, which keeps the aggregation logic simple (`floor(timestamp / window_size)`) and idempotent — safe to upsert repeatedly if the consumer reprocesses a window.
+
+**In-process Python windowing instead of Faust/Flink/Spark Streaming.** At the throughput this simulator produces (5–20 events/sec), a full stream-processing framework is overkill. The consumer buffers events per window key in memory and flushes completed windows to Postgres with `INSERT ... ON CONFLICT DO UPDATE`. This keeps the codebase small and dependency-light, at the cost of not being horizontally scalable — see below.
+
+**Dedup by `transaction_id` at the consumer.** Kafka's at-least-once delivery means the consumer may see a message more than once after a rebalance. A `raw_sales` unique constraint on `transaction_id` plus `INSERT ... ON CONFLICT DO NOTHING` makes raw persistence idempotent; aggregate upserts are naturally idempotent because they recompute per window key.
+
+## What I'd Do With More Time
+
+- **Schema Registry (Avro/Protobuf)** instead of raw JSON, for stronger data contracts between producer and consumer and to catch schema drift at write time rather than read time.
+- **Exactly-once semantics** via Kafka transactions (`enable.idempotence` + transactional producer, `isolation.level=read_committed` consumer) instead of relying on dedup-by-constraint.
+- **Horizontal scaling** of the consumer: the current in-memory windowing assumes a single consumer instance per partition set holds all window state. A real deployment would partition `sales_transactions` by `region` or `store_id` and run one consumer replica per partition, or move to Faust/Flink for proper distributed window state.
+- **Kubernetes deployment** (k3d/minikube manifests) instead of Compose, with a Kafka operator (Strimzi) rather than hand-rolled Zookeeper/Kafka containers.
+- **Anomaly alerting** beyond the z-score flag already in the aggregation — push alerts to Slack/email when a window's revenue z-score crosses a threshold.
+- **Partitioning `raw_sales` by day** (declarative partitioning) once data volume actually warrants it — schema is written to make this a straightforward migration (see comment in `db/init.sql`).
+
+## Repo Structure
+
+```
+real-time-sales-analytics/
+├── docker-compose.yml
+├── .env.example
+├── .github/workflows/ci.yml
+├── producer/            # Kafka event generator
+├── consumer/            # Kafka consumer + windowed aggregation
+├── db/                  # schema + migrations
+├── powerbi/             # optional streaming-dataset push script
+├── tests/               # pytest unit tests
+└── docs/                # architecture diagram
+```
