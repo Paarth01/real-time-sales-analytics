@@ -55,7 +55,7 @@ All connection strings and topic names are externalized — see `.env.example`. 
 **Option A — DirectQuery / scheduled refresh (implemented):**
 1. Open Power BI Desktop → Get Data → PostgreSQL database.
 2. Server: `localhost:5435` (or just `localhost` if mapped to the default port `5432`), Database: `sales_analytics`.
-   * *Note:* PostgreSQL runs with SSL enabled via a self-signed certificate. Power BI will show a certificate-trust warning on first connect. This is expected — click **OK** / **Bypass** to accept and establish the connection.
+   * *Note:* If Power BI displays an "Encryption Support" dialog indicating an encrypted connection cannot be established, click **OK** to fall back to an unencrypted connection. This is expected and perfectly fine for this local development setup.
 3. Choose **DirectQuery** for near-live refresh, or Import with a 1–5 min scheduled refresh.
 4. Pull in the views `revenue_by_region_live`, `top_products_today`, `hourly_revenue_trend`, and table `sales_kpis_1min`.
 5. Build visuals: KPI cards (SUM(revenue), SUM(orders), AOV), a line chart on `hourly_revenue_trend`, a map/bar on `revenue_by_region_live`, a table on `top_products_today`.
