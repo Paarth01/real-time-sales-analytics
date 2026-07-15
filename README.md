@@ -61,7 +61,7 @@ All connection strings and topic names are externalized — see `.env.example`. 
 6. Pull in the views `revenue_by_region_live`, `top_products_today`, `hourly_revenue_trend`, and table `sales_kpis_1min`.
 7. Build visuals: KPI cards (SUM(revenue), SUM(orders), AOV), a line chart on `hourly_revenue_trend`, a map/bar on `revenue_by_region_live`, a table on `top_products_today`.
 
-![Live dashboard](docs/dashboard.png)
+![Live dashboard](docs/dashboard.pdf)
 
 *Note on the numbers above:* revenue figures look large (well into eight figures) because the stack was left running unattended for several hours during testing. This isn't a bug — it's the anomaly injector in `generate_events.py` working as designed: ~3% of events get a 4–10x price spike or a 20–100 unit bulk order, and those heavy-tailed outliers pull the *mean* order value up substantially even though they're individually rare (observed AOV of ~$808 vs. a naive expected value of ~$520 from the base price ranges alone matches the math of that anomaly rate almost exactly). It's intentionally aggressive so the z-score anomaly flagging in `sales_kpis_1min` has something real to catch — see the "Anomaly indicator" table on the dashboard, filtered to `is_anomalous = TRUE`. For a "realistic-looking" demo number instead, lower `ANOMALY_RATE` in `.env` and let the stream run fresh for a shorter window.
 
