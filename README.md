@@ -30,7 +30,7 @@ cp .env.example .env
 docker-compose up --build
 ```
 
-This brings up, in order (via healthchecks): `zookeeper` → `kafka` → `postgres` (auto-applies `db/init.sql`) → `producer` (starts emitting events) → `consumer` (starts aggregating). `pgadmin` is optional and available at `http://localhost:5050`.
+This brings up, in order (via healthchecks): `zookeeper` → `kafka` → `schema-registry` (Avro schema validation) + `postgres` (auto-applies `db/init.sql`) → `producer` (registers the schema, starts emitting events) → `consumer` (starts aggregating). `pgadmin` is optional and available at `http://localhost:5050`.
 
 To confirm data is flowing:
 
@@ -74,6 +74,8 @@ All connection strings and topic names are externalized — see `.env.example`. 
 
 **Kafka over a simpler queue (e.g., Redis Streams, RabbitMQ).** The brief specifically simulates a retail event stream at scale with multiple independent consumers in mind (raw persistence + windowed aggregation could just as easily be split into two consumer groups). Kafka's partitioned log and consumer-group model is the standard for this pattern and is what the target job postings (data engineering / backend) actually list, so it's the more representative choice for a portfolio piece even though it's heavier to operate than a queue.
 
+**Avro + Schema Registry over raw JSON.** JSON gives zero enforcement that producer and consumer agree on field names/types — a typo or a field rename produces malformed events the consumer either crashes on or silently drops, discovered only at runtime. `schemas/sales_transaction.avsc` is the single source of truth, registered with the Confluent Schema Registry (`schema-registry` service) and validated by both sides via `AvroSerializer`/`AvroDeserializer`. The `is_anomaly` field is deliberately given a `default: false` rather than being a bare required field — that's what makes it a backward-compatible schema addition (old data missing the field still deserializes cleanly against the new schema) instead of a breaking change, which is the actual point of having a registry rather than just "JSON but stricter." Tradeoff: one more service to run, and messages aren't human-readable off the wire without a schema-aware tool (`kafka-avro-console-consumer` instead of plain `kafka-console-consumer`). Protobuf would have been a reasonable alternative — Avro was chosen for tighter native integration with the Confluent stack already in use (`confluent-kafka[avro]`) and because the schema-evolution story (defaults on new fields) maps directly onto this pipeline's actual needs.
+
 **Window sizes (1-min and 5-min tumbling).** 1-minute windows give a dashboard tile that feels "live" without excessive write amplification to Postgres; 5-minute windows smooth noise for trend charts. Both are tumbling (non-overlapping) rather than sliding, which keeps the aggregation logic simple (`floor(timestamp / window_size)`) and idempotent — safe to upsert repeatedly if the consumer reprocesses a window.
 
 **In-process Python windowing instead of Faust/Flink/Spark Streaming.** At the throughput this simulator produces (5–20 events/sec), a full stream-processing framework is overkill. The consumer buffers events per window key in memory and flushes completed windows to Postgres with `INSERT ... ON CONFLICT DO UPDATE`. This keeps the codebase small and dependency-light, at the cost of not being horizontally scalable — see below.
@@ -82,7 +84,6 @@ All connection strings and topic names are externalized — see `.env.example`. 
 
 ## What I'd Do With More Time
 
-- **Schema Registry (Avro/Protobuf)** instead of raw JSON, for stronger data contracts between producer and consumer and to catch schema drift at write time rather than read time.
 - **Exactly-once semantics** via Kafka transactions (`enable.idempotence` + transactional producer, `isolation.level=read_committed` consumer) instead of relying on dedup-by-constraint.
 - **Horizontal scaling** of the consumer: the current in-memory windowing assumes a single consumer instance per partition set holds all window state. A real deployment would partition `sales_transactions` by `region` or `store_id` and run one consumer replica per partition, or move to Faust/Flink for proper distributed window state.
 - **Kubernetes deployment** (k3d/minikube manifests) instead of Compose, with a Kafka operator (Strimzi) rather than hand-rolled Zookeeper/Kafka containers.
@@ -96,11 +97,12 @@ real-time-sales-analytics/
 ├── docker-compose.yml
 ├── .env.example
 ├── .github/workflows/ci.yml
-├── producer/            # Kafka event generator
-├── consumer/            # Kafka consumer + windowed aggregation
-├── db/                  # schema + migrations
-├── powerbi/             # optional streaming-dataset push script
-├── tests/               # pytest unit tests
-├── scripts/             # smoke_test.py — verifies the live stack end to end
-└── docs/                # architecture + schema diagrams
+├── schemas/              # Avro schema (source of truth for the Schema Registry)
+├── producer/             # Kafka event generator
+├── consumer/             # Kafka consumer + windowed aggregation
+├── db/                   # schema + migrations
+├── powerbi/              # optional streaming-dataset push script
+├── tests/                # pytest unit tests
+├── scripts/              # smoke_test.py — verifies the live stack end to end
+└── docs/                 # architecture + schema diagrams
 ```

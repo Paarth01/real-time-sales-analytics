@@ -3,11 +3,14 @@
 ```mermaid
 flowchart LR
     subgraph Ingestion
-        P[Producer<br/>generate_events.py] -->|JSON events| K[(Kafka topic:<br/>sales_transactions)]
+        SR[(Schema Registry<br/>sales_transaction.avsc)]
+        P[Producer<br/>generate_events.py] -->|Avro-encoded events| K[(Kafka topic:<br/>sales_transactions)]
+        P -.registers/validates.-> SR
     end
 
     subgraph Processing
         K --> C[Consumer<br/>consume_and_aggregate.py]
+        C -.validates against.-> SR
         C -->|validate, dedup| RS[(raw_sales)]
         C -->|tumbling windows<br/>1-min / 5-min| KPI1[(sales_kpis_1min)]
         C --> KPI5[(sales_kpis_5min)]

@@ -1,0 +1,23 @@
+{
+  "type": "record",
+  "name": "SalesTransaction",
+  "namespace": "com.realtimesalesanalytics",
+  "doc": "A single retail sales transaction emitted by the event generator.",
+  "fields": [
+    {"name": "transaction_id", "type": "string", "doc": "UUID, unique per event"},
+    {"name": "timestamp", "type": "string", "doc": "ISO8601 UTC timestamp of the transaction"},
+    {"name": "store_id", "type": "int"},
+    {"name": "region", "type": "string"},
+    {"name": "product_id", "type": "string"},
+    {"name": "category", "type": "string"},
+    {"name": "quantity", "type": "int"},
+    {"name": "unit_price", "type": "double"},
+    {"name": "payment_method", "type": "string"},
+    {
+      "name": "is_anomaly",
+      "type": "boolean",
+      "default": false,
+      "doc": "True if the event generator injected a synthetic price spike or bulk-order anomaly"
+    }
+  ]
+}

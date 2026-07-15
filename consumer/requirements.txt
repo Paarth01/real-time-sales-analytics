@@ -1,2 +1,2 @@
-confluent-kafka==2.5.3
+confluent-kafka[avro]==2.5.3
 psycopg2-binary==2.9.9

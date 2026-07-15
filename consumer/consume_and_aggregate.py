@@ -1,10 +1,14 @@
 """
 Kafka consumer + in-process stream aggregator.
 
-Consumes raw sales events from Kafka, validates/cleans them, persists them to
-`raw_sales`, and maintains 1-minute and 5-minute tumbling-window aggregations
-(revenue, orders, AOV, and a simple z-score anomaly flag) that are upserted
-into `sales_kpis_1min` / `sales_kpis_5min`.
+Consumes Avro-serialized sales events (validated against a Confluent Schema
+Registry) from Kafka, validates/cleans them, persists them to `raw_sales`,
+and maintains 1-minute and 5-minute tumbling-window aggregations (revenue,
+orders, AOV, and a simple z-score anomaly flag) that are upserted into
+`sales_kpis_1min` / `sales_kpis_5min`.
+
+See producer/generate_events.py's module docstring for why Avro + Schema
+Registry instead of raw JSON.
 
 Why plain Python instead of Faust/Flink/Spark Streaming: at the throughput
 this pipeline is designed for (5-20 events/sec from the simulator), a full
@@ -17,11 +21,10 @@ called out in the README, is that this doesn't horizontally scale past a
 single consumer instance without extra partitioning work.
 
 The module is split so the pure aggregation/validation logic (import-safe,
-no I/O) can be unit tested independently of Kafka/Postgres connectivity --
-see tests/test_consumer.py.
+no I/O) can be unit tested independently of Kafka/Postgres/Schema-Registry
+connectivity -- see tests/test_consumer.py.
 """
 
-import json
 import logging
 import os
 import statistics
@@ -32,7 +35,10 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg2
 import psycopg2.extras
-from confluent_kafka import Consumer, KafkaError
+from confluent_kafka import DeserializingConsumer, KafkaError
+from confluent_kafka.schema_registry import SchemaRegistryClient
+from confluent_kafka.schema_registry.avro import AvroDeserializer
+from confluent_kafka.serialization import StringDeserializer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,6 +49,24 @@ log = logging.getLogger("consumer")
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092")
 KAFKA_TOPIC = os.environ.get("KAFKA_TOPIC", "sales_transactions")
 KAFKA_CONSUMER_GROUP = os.environ.get("KAFKA_CONSUMER_GROUP", "sales-aggregator")
+SCHEMA_REGISTRY_URL = os.environ.get("SCHEMA_REGISTRY_URL", "http://localhost:8081")
+
+def _find_schema_path() -> str:
+    override = os.environ.get("SCHEMA_PATH")
+    if override:
+        return override
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "schemas", "sales_transaction.avsc"),        # Docker: schemas/ copied alongside script
+        os.path.join(here, "..", "schemas", "sales_transaction.avsc"),  # local repo: consumer/../schemas
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return candidates[0]  # fall through so the eventual FileNotFoundError points at the expected location
+
+
+SCHEMA_PATH = _find_schema_path()
 
 POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "localhost")
 POSTGRES_PORT = os.environ.get("POSTGRES_PORT", "5432")
@@ -260,17 +284,30 @@ def wait_for_db(max_attempts: int = 20, delay: float = 3.0):
     raise RuntimeError("postgres not reachable after retries")
 
 
+def load_schema_str() -> str:
+    with open(SCHEMA_PATH, "r") as f:
+        return f.read()
+
+
+def build_consumer() -> DeserializingConsumer:
+    schema_registry_client = SchemaRegistryClient({"url": SCHEMA_REGISTRY_URL})
+    avro_deserializer = AvroDeserializer(schema_registry_client, load_schema_str())
+    consumer_conf = {
+        "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
+        "group.id": KAFKA_CONSUMER_GROUP,
+        "key.deserializer": StringDeserializer("utf_8"),
+        "value.deserializer": avro_deserializer,
+        "auto.offset.reset": "earliest",
+        "enable.auto.commit": True,
+    }
+    return DeserializingConsumer(consumer_conf)
+
+
 def run():
     wait_for_db()
     conn = connect_db()
 
-    consumer_conf = {
-        "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
-        "group.id": KAFKA_CONSUMER_GROUP,
-        "auto.offset.reset": "earliest",
-        "enable.auto.commit": True,
-    }
-    consumer = Consumer(consumer_conf)
+    consumer = build_consumer()
     consumer.subscribe([KAFKA_TOPIC])
 
     aggregators = {name: WindowAggregator(size) for name, size in WINDOW_SIZES.items()}
@@ -280,25 +317,36 @@ def run():
     last_flush = time.time()
     processed, invalid = 0, 0
 
-    log.info("consumer started: topic=%s group=%s", KAFKA_TOPIC, KAFKA_CONSUMER_GROUP)
+    log.info(
+        "consumer started: topic=%s group=%s schema_registry=%s",
+        KAFKA_TOPIC, KAFKA_CONSUMER_GROUP, SCHEMA_REGISTRY_URL,
+    )
 
     running = True
     try:
         while running:
-            msg = consumer.poll(timeout=1.0)
+            try:
+                msg = consumer.poll(timeout=1.0)
+            except Exception as e:
+                # SerializationError and friends: a message on the topic didn't match
+                # the registered schema. Log and skip rather than crashing the loop.
+                invalid += 1
+                log.warning("dropping unparseable message: %s", e)
+                continue
+
             if msg is not None:
                 if msg.error():
                     if msg.error().code() != KafkaError._PARTITION_EOF:
                         log.error("kafka error: %s", msg.error())
                 else:
                     try:
-                        raw_event = json.loads(msg.value())
+                        raw_event = msg.value()  # already a dict, deserialized by AvroDeserializer
                         event = validate_event(raw_event)
                         raw_batch.append(event)
                         for agg in aggregators.values():
                             agg.add_event(event)
                         processed += 1
-                    except (ValidationError, json.JSONDecodeError) as e:
+                    except ValidationError as e:
                         invalid += 1
                         log.warning("dropping invalid event: %s", e)
 

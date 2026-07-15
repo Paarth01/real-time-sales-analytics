@@ -1,21 +1,29 @@
 """
 Synthetic sales event generator.
 
-Emits JSON events to a Kafka topic at a configurable rate to simulate a live
-retail transaction stream.
+Emits Avro-serialized events (registered against a Confluent Schema
+Registry) to a Kafka topic at a configurable rate, simulating a live retail
+transaction stream.
+
+Why Avro + Schema Registry over raw JSON: JSON gives zero enforcement that
+the consumer and producer agree on field names/types -- a producer typo or a
+field rename silently produces malformed events the consumer either crashes
+on or silently drops, and you only find out at runtime, possibly after
+you've been ingesting garbage for hours. Avro registers the schema once
+against the registry, both sides validate against it, and schema evolution
+(e.g. the `is_anomaly` field below, which has a `default: false` specifically
+so old consumers reading new data and new consumers reading old data both
+work) is a first-class, checked operation rather than a hope. The tradeoff
+is operational: one more service to run (`schema-registry` in
+docker-compose.yml), and messages are no longer human-readable off the wire
+without a schema-aware tool (`kafka-avro-console-consumer`, not plain
+`kafka-console-consumer`).
 
 Distribution note: rather than pulling a live Kaggle dataset (Superstore /
-Olist) at runtime -- which would require bundling credentials and a network
-dependency into a container that's supposed to "just work" offline -- the
-category/region/product/payment-method distributions below are modeled on
-the well-known shape of those public datasets (Superstore's category mix and
-regional split in particular). If you want the generator to draw from the
-actual CSV, drop it at producer/data/superstore.csv and swap
-`build_event()`'s sampling for a row draw from that file; the schema and
-Kafka-emission logic don't need to change.
+Olist) at runtime, the category/region/product/payment-method distributions
+below are modeled on the well-known shape of those public datasets.
 """
 
-import json
 import logging
 import os
 import random
@@ -25,7 +33,10 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from confluent_kafka import Producer
+from confluent_kafka import SerializingProducer
+from confluent_kafka.schema_registry import SchemaRegistryClient
+from confluent_kafka.schema_registry.avro import AvroSerializer
+from confluent_kafka.serialization import StringSerializer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,8 +46,26 @@ log = logging.getLogger("producer")
 
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092")
 KAFKA_TOPIC = os.environ.get("KAFKA_TOPIC", "sales_transactions")
+SCHEMA_REGISTRY_URL = os.environ.get("SCHEMA_REGISTRY_URL", "http://localhost:8081")
 EVENTS_PER_SECOND = float(os.environ.get("EVENTS_PER_SECOND", "10"))
 ANOMALY_RATE = float(os.environ.get("ANOMALY_RATE", "0.03"))
+
+def _find_schema_path() -> str:
+    override = os.environ.get("SCHEMA_PATH")
+    if override:
+        return override
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "schemas", "sales_transaction.avsc"),        # Docker: schemas/ copied alongside script
+        os.path.join(here, "..", "schemas", "sales_transaction.avsc"),  # local repo: producer/../schemas
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return candidates[0]  # fall through so the eventual FileNotFoundError points at the expected location
+
+
+SCHEMA_PATH = _find_schema_path()
 
 # Modeled on Superstore-style category/region weighting.
 REGIONS = ["West", "East", "Central", "South"]
@@ -100,19 +129,38 @@ def build_event() -> dict:
     return event
 
 
+def load_schema_str() -> str:
+    with open(SCHEMA_PATH, "r") as f:
+        return f.read()
+
+
+def build_producer() -> SerializingProducer:
+    schema_registry_client = SchemaRegistryClient({"url": SCHEMA_REGISTRY_URL})
+    avro_serializer = AvroSerializer(
+        schema_registry_client,
+        load_schema_str(),
+        conf={"auto.register.schemas": True},
+    )
+    producer_conf = {
+        "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
+        "key.serializer": StringSerializer("utf_8"),
+        "value.serializer": avro_serializer,
+    }
+    return SerializingProducer(producer_conf)
+
+
 def delivery_report(err, msg):
     if err is not None:
         log.error("delivery failed: %s", err)
 
 
 def run():
-    producer_conf = {"bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS}
-    producer = Producer(producer_conf)
+    producer = build_producer()
 
     interval = 1.0 / EVENTS_PER_SECOND if EVENTS_PER_SECOND > 0 else 1.0
     log.info(
-        "starting producer: topic=%s rate=%.1f/s anomaly_rate=%.2f",
-        KAFKA_TOPIC, EVENTS_PER_SECOND, ANOMALY_RATE,
+        "starting producer: topic=%s rate=%.1f/s anomaly_rate=%.2f schema_registry=%s",
+        KAFKA_TOPIC, EVENTS_PER_SECOND, ANOMALY_RATE, SCHEMA_REGISTRY_URL,
     )
 
     running = True
@@ -129,10 +177,10 @@ def run():
     while running:
         event = build_event()
         producer.produce(
-            KAFKA_TOPIC,
+            topic=KAFKA_TOPIC,
             key=event["transaction_id"],
-            value=json.dumps(event),
-            callback=delivery_report,
+            value=event,
+            on_delivery=delivery_report,
         )
         producer.poll(0)
         sent += 1
@@ -150,3 +198,4 @@ if __name__ == "__main__":
     except Exception:
         log.exception("producer crashed")
         sys.exit(1)
+

@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Build producer image
-        run: docker build -t sales-producer:ci ./producer
+        run: docker build -f producer/Dockerfile -t sales-producer:ci .
 
       - name: Build consumer image
-        run: docker build -t sales-consumer:ci ./consumer
+        run: docker build -f consumer/Dockerfile -t sales-consumer:ci .
