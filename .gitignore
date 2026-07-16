@@ -8,3 +8,4 @@ venv/
 .ruff_cache/
 .DS_Store
 pgdata/
+k8s/secret.yaml

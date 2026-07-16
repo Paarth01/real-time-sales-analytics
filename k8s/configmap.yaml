@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sales-config
+  namespace: sales-analytics
+data:
+  # --- Kafka ---
+  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  KAFKA_TOPIC: "sales_transactions"
+  KAFKA_CONSUMER_GROUP: "sales-aggregator"
+
+  # --- Schema Registry ---
+  SCHEMA_REGISTRY_URL: "http://schema-registry:8081"
+
+  # --- Producer ---
+  EVENTS_PER_SECOND: "10"
+  ANOMALY_RATE: "0.03"
+
+  # --- PostgreSQL (non-secret) ---
+  POSTGRES_HOST: "postgres"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: "sales_analytics"
+  POSTGRES_USER: "sales"
+
+  # --- Anomaly Alerting (non-secret) ---
+  ALERT_COOLDOWN_SECONDS: "300"
+  SMTP_PORT: "587"
+  SMTP_USE_TLS: "true"

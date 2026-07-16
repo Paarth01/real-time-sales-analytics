@@ -46,6 +46,8 @@ pip install -r requirements-dev.txt --break-system-packages   # if not already i
 python scripts/smoke_test.py --timeout 30
 ```
 
+**Alternative: Kubernetes.** The whole stack also deploys to a local k3d/minikube cluster instead of Compose — see [`k8s/README.md`](k8s/README.md) for full setup, teardown, and an honest list of what's simplified vs. a production Kubernetes deployment.
+
 ## Environment Variables
 
 All connection strings and topic names are externalized — see `.env.example`. Nothing is hardcoded in application code; both `producer` and `consumer` read config exclusively from environment variables (with sane local defaults for solo development outside Docker).
@@ -102,7 +104,7 @@ The consumer already flags anomalous windows via a rolling z-score (`sales_kpis_
 
 - **Exactly-once semantics** via Kafka transactions (`enable.idempotence` + transactional producer, `isolation.level=read_committed` consumer) instead of relying on dedup-by-constraint.
 - **Horizontal scaling** of the consumer: the current in-memory windowing assumes a single consumer instance per partition set holds all window state. A real deployment would partition `sales_transactions` by `region` or `store_id` and run one consumer replica per partition, or move to Faust/Flink for proper distributed window state.
-- **Kubernetes deployment** (k3d/minikube manifests) instead of Compose, with a Kafka operator (Strimzi) rather than hand-rolled Zookeeper/Kafka containers.
+- **Strimzi operator** for Kafka/Zookeeper/Schema Registry instead of hand-rolled Deployments — see `k8s/README.md`'s "What's Simplified" section for the full list of what a production Kubernetes deployment would add on top of what's here (Helm chart, real registry, NetworkPolicies, measured resource limits, autoscaling).
 - **Partitioning `raw_sales` by day** (declarative partitioning) once data volume actually warrants it — schema is written to make this a straightforward migration (see comment in `db/init.sql`).
 - **Shared alert cooldown state** (currently in-process memory in `consumer/alerting.py`) would need to move to Redis or a Postgres table before the consumer could run multiple replicas — otherwise each replica alerts independently with no shared cooldown.
 
@@ -120,5 +122,6 @@ real-time-sales-analytics/
 ├── powerbi/              # optional streaming-dataset push script
 ├── tests/                # pytest unit tests
 ├── scripts/              # smoke_test.py — verifies the live stack end to end
+├── k8s/                  # Kubernetes manifests (alternative to docker-compose)
 └── docs/                 # architecture + schema diagrams
 ```
