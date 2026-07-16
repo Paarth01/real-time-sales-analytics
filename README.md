@@ -70,11 +70,27 @@ All connection strings and topic names are externalized — see `.env.example`. 
 **Option B — Push (Streaming Dataset, extension):**
 `powerbi/push_to_powerbi.py` polls `sales_kpis_1min` for new rows and pushes them to a Power BI **Streaming Dataset** via REST API for a tile that updates without manual refresh. Requires a Power BI Pro account, an Azure AD app registration, and a Push/Streaming dataset created in a Power BI workspace. See the script header for the exact setup steps and required env vars (`POWERBI_PUSH_URL`, or `AZURE_TENANT_ID`/`AZURE_CLIENT_ID`/`AZURE_CLIENT_SECRET`/`POWERBI_GROUP_ID`/`POWERBI_DATASET_ID` for the REST-auth flow).
 
+## Anomaly Alerting
+
+The consumer already flags anomalous windows via a rolling z-score (`sales_kpis_1min.is_anomalous`, visible in the dashboard's anomaly table). `consumer/alerting.py` turns that flag into a real notification — Slack and/or email, both independently optional. Nothing fires unless configured; this is safe to leave enabled with no channels set up (CI, local dev with no `.env` alerting section filled in).
+
+**Slack setup:**
+1. Create an [Incoming Webhook](https://api.slack.com/messaging/webhooks) in a Slack workspace, pick a channel.
+2. Set `SLACK_WEBHOOK_URL` in `.env` to the generated webhook URL.
+
+**Email setup (any SMTP provider — Gmail, SendGrid, etc.):**
+1. Set `ALERT_EMAIL_TO`, `ALERT_EMAIL_FROM`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` in `.env`. Leave `SMTP_USE_TLS=true` unless your provider specifically requires otherwise.
+2. For Gmail specifically: `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, and `SMTP_PASSWORD` must be an [app password](https://myaccount.google.com/apppasswords), not your regular account password.
+
+**Cooldown:** `ALERT_COOLDOWN_SECONDS` (default 300) suppresses repeat alerts for the same `(region, category)` pair within the window — without it, the anomaly injector's ~3% event-level trigger rate would flood both channels with near-duplicate alerts for what's really one ongoing spike. It also naturally dedupes the 1-minute and 5-minute aggregation tables both flagging the same underlying event moments apart.
+
 ## Design Decisions
 
 **Kafka over a simpler queue (e.g., Redis Streams, RabbitMQ).** The brief specifically simulates a retail event stream at scale with multiple independent consumers in mind (raw persistence + windowed aggregation could just as easily be split into two consumer groups). Kafka's partitioned log and consumer-group model is the standard for this pattern and is what the target job postings (data engineering / backend) actually list, so it's the more representative choice for a portfolio piece even though it's heavier to operate than a queue.
 
 **Avro + Schema Registry over raw JSON.** JSON gives zero enforcement that producer and consumer agree on field names/types — a typo or a field rename produces malformed events the consumer either crashes on or silently drops, discovered only at runtime. `schemas/sales_transaction.avsc` is the single source of truth, registered with the Confluent Schema Registry (`schema-registry` service) and validated by both sides via `AvroSerializer`/`AvroDeserializer`. The `is_anomaly` field is deliberately given a `default: false` rather than being a bare required field — that's what makes it a backward-compatible schema addition (old data missing the field still deserializes cleanly against the new schema) instead of a breaking change, which is the actual point of having a registry rather than just "JSON but stricter." Tradeoff: one more service to run, and messages aren't human-readable off the wire without a schema-aware tool (`kafka-avro-console-consumer` instead of plain `kafka-console-consumer`). Protobuf would have been a reasonable alternative — Avro was chosen for tighter native integration with the Confluent stack already in use (`confluent-kafka[avro]`) and because the schema-evolution story (defaults on new fields) maps directly onto this pipeline's actual needs.
+
+**Alerting fails open, not closed.** `dispatch_alerts()` catches and logs Slack/SMTP errors rather than letting them propagate — a downed webhook or an SMTP timeout must not crash the consumer's main loop and stop the actual pipeline (raw persistence, aggregation) over what's ultimately a best-effort notification. The cooldown state lives in plain process memory rather than Redis or Postgres, matching the same single-consumer-instance assumption as `WindowAggregator`'s window state (see "Horizontal scaling" below) — acceptable for this pipeline's scale, and called out as a real gap rather than left implicit.
 
 **Window sizes (1-min and 5-min tumbling).** 1-minute windows give a dashboard tile that feels "live" without excessive write amplification to Postgres; 5-minute windows smooth noise for trend charts. Both are tumbling (non-overlapping) rather than sliding, which keeps the aggregation logic simple (`floor(timestamp / window_size)`) and idempotent — safe to upsert repeatedly if the consumer reprocesses a window.
 
@@ -87,8 +103,8 @@ All connection strings and topic names are externalized — see `.env.example`. 
 - **Exactly-once semantics** via Kafka transactions (`enable.idempotence` + transactional producer, `isolation.level=read_committed` consumer) instead of relying on dedup-by-constraint.
 - **Horizontal scaling** of the consumer: the current in-memory windowing assumes a single consumer instance per partition set holds all window state. A real deployment would partition `sales_transactions` by `region` or `store_id` and run one consumer replica per partition, or move to Faust/Flink for proper distributed window state.
 - **Kubernetes deployment** (k3d/minikube manifests) instead of Compose, with a Kafka operator (Strimzi) rather than hand-rolled Zookeeper/Kafka containers.
-- **Anomaly alerting** beyond the z-score flag already in the aggregation — push alerts to Slack/email when a window's revenue z-score crosses a threshold.
 - **Partitioning `raw_sales` by day** (declarative partitioning) once data volume actually warrants it — schema is written to make this a straightforward migration (see comment in `db/init.sql`).
+- **Shared alert cooldown state** (currently in-process memory in `consumer/alerting.py`) would need to move to Redis or a Postgres table before the consumer could run multiple replicas — otherwise each replica alerts independently with no shared cooldown.
 
 ## Repo Structure
 
@@ -99,7 +115,7 @@ real-time-sales-analytics/
 ├── .github/workflows/ci.yml
 ├── schemas/              # Avro schema (source of truth for the Schema Registry)
 ├── producer/             # Kafka event generator
-├── consumer/             # Kafka consumer + windowed aggregation
+├── consumer/             # Kafka consumer + windowed aggregation + alerting.py
 ├── db/                   # schema + migrations
 ├── powerbi/              # optional streaming-dataset push script
 ├── tests/                # pytest unit tests

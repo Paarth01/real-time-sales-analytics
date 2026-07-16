@@ -110,6 +110,15 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-sales_analytics}
       POSTGRES_USER: ${POSTGRES_USER:-sales}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sales_dev_password}
+      ALERT_COOLDOWN_SECONDS: ${ALERT_COOLDOWN_SECONDS:-300}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
     restart: unless-stopped
 
   pgadmin:

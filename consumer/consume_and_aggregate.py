@@ -33,6 +33,7 @@ import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
+import alerting
 import psycopg2
 import psycopg2.extras
 from confluent_kafka import DeserializingConsumer, KafkaError
@@ -270,6 +271,7 @@ def flush_windows(conn, table: str, rows: list[dict]) -> None:
                 "ANOMALY window=%s region=%s category=%s revenue=%.2f zscore=%s",
                 r["window_start"], r["region"], r["category"], r["revenue"], r["revenue_zscore"],
             )
+    alerting.dispatch_alerts(rows, table_name=table)
 
 
 def wait_for_db(max_attempts: int = 20, delay: float = 3.0):
