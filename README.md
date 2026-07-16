@@ -1,5 +1,30 @@
 # Real-Time Sales Analytics Pipeline
 
+[![CI](https://github.com/Paarth01/real-time-sales-analytics/actions/workflows/ci.yml/badge.svg)](https://github.com/Paarth01/real-time-sales-analytics/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-37%20passing-brightgreen)](tests/)
+[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**A Kafka → PostgreSQL → Power BI streaming pipeline with Avro schema contracts, real-time anomaly alerting, and a Kubernetes deployment path — built, tested, and CI'd end to end.**
+
+<!--
+  Record a short screen capture of the Power BI dashboard's Page Refresh
+  visibly updating (ScreenToGif on Windows, or macOS's built-in Cmd+Shift+5
+  screen recording -> convert to GIF), save it as docs/demo.gif, and this
+  renders automatically. A live dashboard beats a static screenshot by a
+  wide margin for a first impression — this is the single highest-leverage
+  thing left to add to this README.
+-->
+![Live dashboard demo](docs/demo.gif)
+
+**What this demonstrates:**
+- **Event streaming** — Kafka producer/consumer with tumbling-window aggregation (1-min / 5-min), not just a toy pub/sub example
+- **Schema contracts** — Avro + Confluent Schema Registry, including a real backward-compatible schema evolution (`is_anomaly` field with a default)
+- **Production concerns handled, not skipped** — idempotent dedup, anomaly detection via rolling z-score, real Slack/email alerting with cooldown, honest documentation of what's simplified vs. production-grade
+- **Actually tested** — 37 unit tests (including a real Avro round-trip test against the schema, not a mock), green CI on every push
+- **Two deployment paths** — Docker Compose for local dev, Kubernetes manifests (validated against the real K8s OpenAPI schema) for a cluster
+- **BI integration** — live Power BI dashboard via DirectQuery, with an optional Streaming Dataset push path
+
 A streaming analytics pipeline that ingests synthetic retail sales transactions through Apache Kafka, aggregates them into rolling KPI windows with a Python consumer, persists raw and aggregated data in PostgreSQL, and visualizes live KPIs in Power BI.
 
 ```
@@ -24,6 +49,7 @@ See `docs/architecture.md` for a Mermaid diagram (renders directly on GitHub), a
 Python 3.11, Apache Kafka (Confluent images), PostgreSQL 16, Docker Compose, Power BI.
 
 ## Quickstart
+
 
 ```bash
 cp .env.example .env
