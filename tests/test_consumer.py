@@ -172,10 +172,24 @@ def test_zscore_needs_three_windows_and_some_spread():
     {"quantity": 2**31},                      # INTEGER
     {"quantity": 0.5},                        # int() makes it 0, which the CHECK rejects
     {"store_id": 2**31},
+    {"region": "W" * 201},                    # a 3000-character region overflowed a btree index entry
+    {"timestamp": "9999-12-31T23:59:59-01:00"},  # window arithmetic overflowed datetime
+    {"timestamp": "0001-01-01T00:00:00+01:00"},
+    {"unit_price": 99_999_999.995},           # rounds to 100000000.00 in NUMERIC(10, 2)
+    {"quantity": 821_811, "unit_price": 12_168.247852},  # stored price 12168.25: revenue overflows
 ])
 def test_values_the_database_rejects_are_invalid(override):
     with pytest.raises(ValidationError):
         validate_event(make_event(**override))  # was accepted, then failed every flush
+
+
+@pytest.mark.parametrize("override", [
+    {"unit_price": 99_999_999.994},                    # rounds to 99999999.99
+    {"quantity": 4_859, "unit_price": 2_058_036.633459},  # stored price 2058036.63: revenue 9999999985.17
+    {"unit_price": 0.004},
+])
+def test_values_that_fit_after_rounding_are_valid(override):
+    validate_event(make_event(**override))  # Postgres rounds the price to cents before the revenue
 
 
 def test_registry_outages_are_transient_and_bad_data_is_not():
@@ -183,7 +197,10 @@ def test_registry_outages_are_transient_and_bad_data_is_not():
     from confluent_kafka.serialization import SerializationError
     assert is_transient(requests.ConnectionError("registry down"))
     assert is_transient(SchemaRegistryError(503, 50301, "unavailable"))
+    for status in (401, 403, 408, 429):  # auth, timeout, rate limit: the registry, not the message
+        assert is_transient(SchemaRegistryError(status, status * 100, "registry trouble"))
     assert not is_transient(SchemaRegistryError(404, 40403, "schema not found"))
+    assert not is_transient(SchemaRegistryError(422, 42202, "invalid schema"))
     assert not is_transient(SerializationError("Unexpected magic byte 7"))
 
 
@@ -273,14 +290,14 @@ class _FakeConsumer:
         self.log.append("close")
 
 
-def _run(monkeypatch, script, log=None):
+def _run(monkeypatch, script, log=None, flush_interval=3600):
     log, stored = ([] if log is None else log), []
     consumer = _FakeConsumer(script, log)
     monkeypatch.setattr(consumer_module, "wait_for_db", lambda: None)
     monkeypatch.setattr(consumer_module, "connect_db", lambda: _Recorder(log))
     monkeypatch.setattr(consumer_module, "build_consumer", lambda: consumer)
     monkeypatch.setattr(consumer_module, "load_unscored", lambda *a: None)
-    monkeypatch.setattr(consumer_module, "FLUSH_INTERVAL_SECONDS", 3600)  # only the shutdown flush
+    monkeypatch.setattr(consumer_module, "FLUSH_INTERVAL_SECONDS", flush_interval)
     monkeypatch.setattr(consumer_module, "write_raw_batch",
                         lambda cur, events: (stored.extend(e["transaction_id"] for e in events), log.append("raw")))
     monkeypatch.setattr(consumer_module, "recompute_windows", lambda *a: None)
@@ -329,3 +346,18 @@ def test_a_registry_outage_stops_the_consumer_without_committing(monkeypatch):
     with pytest.raises(ValueDeserializationError):
         _run(monkeypatch, [make_event(), down], log)
     assert "kafka_commit" not in log  # was skipped and committed: the event was lost
+
+
+def test_periodic_flushes_store_every_event_before_each_commit(monkeypatch):
+    ids = _ids(3)
+    log, stored = _run(monkeypatch, [make_event(transaction_id=i) for i in ids], flush_interval=0)
+    assert stored == ids
+    commits = [i for i, entry in enumerate(log) if entry == "kafka_commit"]
+    assert len(commits) >= 3 and all(log[i - 1] == "db_commit" for i in commits)
+
+
+def test_run_restores_the_signal_handlers(monkeypatch):
+    import signal
+    before = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+    _run(monkeypatch, [make_event()])
+    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before  # Ctrl-C works again

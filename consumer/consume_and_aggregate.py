@@ -39,9 +39,11 @@ import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 
 import alerting
 import psycopg2
+import psycopg2.errors
 import psycopg2.extras
 import requests
 from confluent_kafka import DeserializingConsumer, KafkaError, KafkaException
@@ -109,10 +111,13 @@ UNSCORED_LOOKBACK = timedelta(days=1)  # on startup, score ended windows this re
 # Limits of the columns in db/init.sql. An event Postgres would reject must be rejected here: offsets
 # are committed only after the batch is stored, so a value the database refuses would stall the
 # consumer on that batch for good.
-INT_MAX = 2**31 - 1                # INTEGER
-MAX_UNIT_PRICE = 99_999_999.99     # unit_price NUMERIC(10, 2)
-MAX_REVENUE = 9_999_999_999.99     # revenue NUMERIC(12, 2) = quantity * unit_price
-ZSCORE_LIMIT = 9999.9999           # revenue_zscore NUMERIC(8, 4)
+INT_MAX = 2**31 - 1                       # INTEGER
+CENT = Decimal("0.01")
+MAX_UNIT_PRICE = Decimal("99999999.99")   # unit_price NUMERIC(10, 2)
+MAX_REVENUE = Decimal("9999999999.99")    # revenue NUMERIC(12, 2) = quantity * unit_price
+MAX_TEXT = 200                            # region/category/... are indexed; a btree entry holds about 2.7 kB
+YEARS = (1970, 9998)                      # window arithmetic must not overflow Python's datetime
+ZSCORE_LIMIT = 9999.9999                  # revenue_zscore NUMERIC(8, 4)
 
 
 class ValidationError(Exception):
@@ -133,6 +138,8 @@ def validate_event(event: dict) -> dict:
     for field in ("transaction_id", "region", "product_id", "category", "payment_method"):
         if "\x00" in event[field]:
             raise ValidationError(f"field {field} contains a NUL character")
+        if len(event[field]) > MAX_TEXT:
+            raise ValidationError(f"field {field} is longer than {MAX_TEXT} characters")
     try:
         uuid.UUID(event["transaction_id"])
     except ValueError:
@@ -145,15 +152,19 @@ def validate_event(event: dict) -> dict:
         raise ValidationError("quantity must be > 0")
     if int(event["quantity"]) > INT_MAX:
         raise ValidationError("quantity is out of range")
-    if event["unit_price"] < 0:
+    # the price as Postgres stores it: NUMERIC(10, 2) rounds the decimal text of the float half up
+    price = Decimal(repr(event["unit_price"])).quantize(CENT, ROUND_HALF_UP)
+    if price < 0:
         raise ValidationError("unit_price must be >= 0")
-    if event["unit_price"] > MAX_UNIT_PRICE or int(event["quantity"]) * event["unit_price"] > MAX_REVENUE:
+    if price > MAX_UNIT_PRICE or int(event["quantity"]) * price > MAX_REVENUE:
         raise ValidationError("unit_price or revenue is too large to store")
 
     try:
         ts = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
     except ValueError as e:
         raise ValidationError(f"unparseable timestamp: {e}")
+    if not YEARS[0] <= ts.year <= YEARS[1]:
+        raise ValidationError(f"timestamp year {ts.year} is out of range")
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
 
@@ -272,7 +283,7 @@ INSERT_RAW_SQL = """
 
 # Errors that come from the data, not from the database being unavailable: retrying the same batch
 # would fail the same way forever.
-REJECTED = (psycopg2.DataError, psycopg2.IntegrityError, ValueError)
+REJECTED = (psycopg2.DataError, psycopg2.IntegrityError, psycopg2.errors.ProgramLimitExceeded, ValueError)
 
 
 def connect_db():
@@ -418,7 +429,9 @@ def is_transient(exc: Exception) -> bool:
     down or erroring): the message must be replayed later, not skipped."""
     if isinstance(exc, requests.RequestException):
         return True
-    return isinstance(exc, SchemaRegistryError) and not 400 <= exc.http_status_code < 500
+    # 404/422: this schema id doesn't exist or isn't usable -- about the message. Anything else (5xx,
+    # timeouts, rate limits, auth) is about the registry, and skipping would lose valid events.
+    return isinstance(exc, SchemaRegistryError) and exc.http_status_code not in (404, 422)
 
 
 def wait_for_db(max_attempts: int = 20, delay: float = 3.0):
@@ -471,7 +484,8 @@ def run():
     # SIGINT (Ctrl-C) and SIGTERM (docker stop) only ask the loop to stop. Raising KeyboardInterrupt
     # could drop a message poll() had just returned (its offset already stored) or cut a flush short.
     stop_requested: list[int] = []
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    for sig in previous_handlers:
         signal.signal(sig, lambda signum, frame: stop_requested.append(signum))
 
     log.info(
@@ -502,7 +516,7 @@ def run():
                     for tracker in trackers.values():
                         tracker.add_event(event)
                     processed += 1
-                except ValidationError as e:
+                except (ValidationError, OverflowError) as e:  # OverflowError: date arithmetic on the event
                     invalid += 1
                     log.warning("dropping invalid event: %s", e)
 
@@ -518,6 +532,8 @@ def run():
         # start scores them once they have ended (load_unscored).
         flush(conn, consumer, raw_batch, trackers, datetime.now(timezone.utc))
     finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
         consumer.close()
         conn.close()
         log.info("consumer stopped: processed=%d invalid=%d", processed, invalid)

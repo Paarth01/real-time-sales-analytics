@@ -15,7 +15,8 @@ from consume_and_aggregate import WINDOW_SIZES, WindowTracker, flush, load_unsco
 
 DSN = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not DSN, reason="set TEST_DATABASE_URL to run the Postgres tests")
-INIT_SQL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "db", "init.sql")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INIT_SQL = os.path.join(ROOT, "db", "init.sql")
 W = datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
 
 
@@ -188,3 +189,38 @@ def test_windows_open_at_shutdown_are_scored_after_a_restart(conn):
     load_unscored(conn, restarted, W + timedelta(minutes=6))
     flush(conn, FakeConsumer(), [], restarted, W + timedelta(minutes=6))
     assert window(conn, start=W + timedelta(minutes=4))[4] is True  # was never scored
+
+
+def test_the_largest_valid_values_are_stored(conn):
+    run_batch(conn, [ev(5, 99_999_999.99, quantity=100)], trackers(), W + timedelta(minutes=2))
+    assert window(conn)[:2] == (Decimal("9999999999.00"), 1)
+
+
+def test_power_bi_push_keeps_polling_with_a_moving_clock(conn, monkeypatch):
+    import sys
+    import time
+    real_sleep = time.sleep  # pb.time is the time module itself: keep the real function
+    sys.path.insert(0, os.path.join(ROOT, "powerbi"))
+    import push_to_powerbi as pb
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT now()")
+        t0 = cur.fetchone()[0]
+        for region, age in (("A-final", 100), ("B-final-in-a-moment", 89.5), ("C-open", 10)):
+            cur.execute("INSERT INTO sales_kpis_1min (window_start, region, category, revenue, orders, "
+                        "avg_order_value) VALUES (%s, %s, 'Tech', 1, 1, 1)", (t0 - timedelta(seconds=age), region))
+    conn.commit()
+    pushed, sleeps = [], []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) > 1:
+            raise KeyboardInterrupt  # stop after the second poll
+        real_sleep(1.5)  # B becomes final (90 s after its start) meanwhile
+
+    monkeypatch.setattr(pb, "connect_db", lambda: connect(conn.get_dsn_parameters()["options"].split("=")[-1]))
+    monkeypatch.setattr(pb, "push_rows", lambda rows: pushed.extend(r["region"] for r in rows))
+    monkeypatch.setattr(pb.time, "sleep", fake_sleep)
+    with pytest.raises(KeyboardInterrupt):
+        pb.run(once=False)
+    assert pushed == ["A-final", "B-final-in-a-moment"]  # B was never pushed: now() stayed at the first poll

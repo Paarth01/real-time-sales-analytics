@@ -141,9 +141,17 @@ def push_rows(rows: list[dict]) -> None:
     log.info("pushed %d rows to Power BI streaming dataset", len(rows))
 
 
+def initial_cursor(now: datetime) -> tuple:
+    """Start with the windows that became final during the last poll interval (a window is final 90 s
+    after it starts: it ends after 1 min, and is scored within 30 s). For --once under cron, each run
+    then pushes what became final since the previous run."""
+    return (now - timedelta(seconds=90 + POLL_INTERVAL_SECONDS), "", "")
+
+
 def run(once: bool):
     conn = connect_db()
-    since = (datetime.now(timezone.utc) - timedelta(minutes=1), "", "")  # windows ending from now on
+    conn.autocommit = True  # each poll its own transaction, so now() moves on between polls
+    since = initial_cursor(datetime.now(timezone.utc))
 
     while True:
         rows = fetch_new_rows(conn, since)
