@@ -23,13 +23,13 @@ A producer emits synthetic retail transactions as Avro, validated against a Conf
 ## Key features
 
 - **Schema contract:** Avro + Schema Registry on both sides. `is_anomaly` was added with `default: false`, a backward-compatible schema change ([`schemas/sales_transaction.avsc`](schemas/sales_transaction.avsc)).
-- **Windowed aggregation:** 1-min and 5-min tumbling windows keyed by `(window_start, region, category)`, flushed every 15 s with `INSERT … ON CONFLICT DO UPDATE` ([`consumer/consume_and_aggregate.py`](consumer/consume_and_aggregate.py)).
-- **Anomaly flag:** rolling z-score over the last 20 windows of each series. A window is flagged at |z| ≥ 2.5 once 3 or more windows of history exist.
-- **Idempotent raw writes:** `transaction_id` is a UUID primary key, and inserts use `ON CONFLICT DO NOTHING`.
+- **Windowed aggregation:** 1-min and 5-min tumbling windows keyed by `(window_start, region, category)`. Every 15 s each window touched by new events is recomputed from `raw_sales` with `INSERT … SELECT SUM … ON CONFLICT DO UPDATE` ([`consumer/consume_and_aggregate.py`](consumer/consume_and_aggregate.py)).
+- **Anomaly flag:** rolling z-score over the previous 20 windows of each series, read from the table. A window is flagged at |z| ≥ 2.5 once 3 or more windows of history exist.
+- **At-least-once, idempotent:** `transaction_id` is a UUID primary key, and inserts use `ON CONFLICT DO NOTHING`. Kafka offsets are committed by hand, only after the Postgres transaction that stores a batch, so a crash replays the batch, and the replay changes nothing already stored.
 - **Alerting:** Slack webhook and/or SMTP, both optional. A per-`(region, category)` cooldown (default 300 s) applies, and delivery failures are logged, not raised ([`consumer/alerting.py`](consumer/alerting.py)).
 - **Event generator:** weighted regions, categories and payment methods across 25 stores. About 3% of events get a 4–10× price spike or a 20–100 unit bulk order ([`producer/generate_events.py`](producer/generate_events.py)).
 - **Two ways to run:** Docker Compose with healthcheck-ordered startup, or Kubernetes manifests for a local k3d/minikube cluster ([`k8s/`](k8s/README.md)).
-- **Tests + CI:** 37 unit tests and ruff run on every push and PR to `main`, followed by Docker builds of both images.
+- **Tests + CI:** 47 tests (41 unit tests, plus 6 that run against a real PostgreSQL service in CI) and ruff run on every push and PR to `main`, followed by Docker builds of both images.
 
 ## Tech stack
 
@@ -51,7 +51,7 @@ flowchart LR
     SR -.->|"schema lookup"| C["Consumer<br/>consume_and_aggregate.py"]
     K --> C
     C -->|"batch insert every 15 s"| RS[("raw_sales")]
-    C -->|"closed windows: upsert + z-score"| KPI[("sales_kpis_1min<br/>sales_kpis_5min")]
+    RS -->|"touched windows recomputed;<br/>ended ones scored"| KPI[("sales_kpis_1min<br/>sales_kpis_5min")]
     C -->|"anomalous windows"| A["alerting.py<br/>Slack / SMTP + cooldown"]
     RS --> V[["Views: revenue_by_region_live,<br/>top_products_today, hourly_revenue_trend"]]
     V --> BI["Power BI<br/>DirectQuery"]
@@ -59,7 +59,12 @@ flowchart LR
     KPI -.->|"optional"| PUSH["push_to_powerbi.py"] -.-> ST["Power BI<br/>streaming dataset"]
 ```
 
-The consumer polls Kafka continuously and buffers events in memory. Every 15 s it writes the buffered raw rows, then closes every window that has fully elapsed (`window_start ≤ floor(now) − size`). It scores each closed window against that series' history, upserts it, and passes anomalous rows to the alerter. The ER diagram and view definitions are in [`docs/schema.md`](docs/schema.md).
+The consumer polls Kafka continuously and buffers events in memory. Every 15 s, in one Postgres transaction, it:
+- inserts the buffered raw rows (duplicates are skipped);
+- recomputes every window those events fall into from `raw_sales`;
+- scores each window that has fully elapsed (`window_start + size ≤ now`) against that series' previous windows.
+
+Only after that transaction commits does it commit its Kafka offsets and pass anomalous windows to the alerter. The current, still-open window is stored too, and its totals grow every 15 s. The ER diagram and view definitions are in [`docs/schema.md`](docs/schema.md).
 
 ## Getting started
 
@@ -76,6 +81,8 @@ docker compose up --build
 ```
 
 Healthchecks gate the startup. Kafka waits for Zookeeper, and the Schema Registry waits for Kafka. The producer waits for both, and the consumer also waits for Postgres, which applies `db/init.sql` on first boot. pgAdmin sits behind a Compose profile: `docker compose --profile debug up` serves it on <http://localhost:5050>.
+
+From the host, Kafka is on `localhost:29092`, Schema Registry on `localhost:8081` and Postgres on `localhost:5432`. `localhost:29092` is the producer's and consumer's default when `KAFKA_BOOTSTRAP_SERVERS` is unset, so either can run outside Compose against the Compose services.
 
 ### Configuration
 
@@ -113,17 +120,18 @@ python scripts/smoke_test.py --timeout 30    # tables exist, raw_sales growing, 
 ```bash
 pip install -r requirements-dev.txt
 ruff check producer consumer powerbi tests scripts
-pytest tests -v          # 37 tests
+pytest tests -v          # 41 tests; 47 with TEST_DATABASE_URL set (see below)
 ```
 
 | Test file | Tests | What it covers |
 |---|---|---|
 | `tests/test_producer.py` | 10 | Event shape, value ranges, anomaly rate, schema validity, Avro round-trip of generated events with `fastavro` |
-| `tests/test_consumer.py` | 14 | Validation and rejection rules, window flooring, per-key aggregation, open windows not flushed, z-score flagging |
+| `tests/test_consumer.py` | 18 | Validation and rejection rules, window flooring, which windows get recomputed and scored, z-score flagging, no auto-commit, offsets committed only after the Postgres commit |
+| `tests/test_postgres.py` | 6 | Against real PostgreSQL: a late event adds to a flushed window, a replayed batch changes nothing, an open window survives a restart, offsets are committed only once the rows are visible to another connection, z-score history read across restarts |
 | `tests/test_alerting.py` | 13 | Channel configuration, per-key cooldown, Slack dispatch (mocked HTTP), fail-open on Slack errors |
 
 > [!NOTE]
-> The unit tests don't start Kafka or PostgreSQL. `scripts/smoke_test.py` checks the running stack end to end, but it is run by hand and isn't part of CI.
+> `tests/test_postgres.py` needs a PostgreSQL to create throwaway schemas in, for example `TEST_DATABASE_URL=postgresql://sales:sales_dev_password@localhost:5432/sales_analytics` with the Compose stack running. CI provides one; without it those tests are skipped. No test starts Kafka. `scripts/smoke_test.py` checks the running stack end to end, but it is run by hand and isn't part of CI.
 
 ## Project structure
 
@@ -137,15 +145,17 @@ powerbi/push_to_powerbi.py         Optional streaming-dataset push
 scripts/smoke_test.py              End-to-end check against the running stack
 k8s/                               Manifests + build-and-load script for k3d/minikube
 docs/                              Architecture, schema/ER diagram, dashboard screenshot
-tests/                             37 unit tests
+tests/                             Unit tests, plus PostgreSQL tests (test_postgres.py)
 .github/workflows/ci.yml           Lint + tests, then Docker image builds
 ```
 
 ## Technical implementation
 
-**Window flushing.** `floor_to_window` floors a UTC timestamp to the window size since the epoch. `pop_completed_windows` closes only windows that end at or before the start of the current window, so an in-progress window is never written half-full ([`consume_and_aggregate.py`](consumer/consume_and_aggregate.py)).
+**Windows recomputed from `raw_sales`.** `floor_to_window` floors a UTC timestamp to the window size since the epoch. `WindowTracker` only remembers which windows new events fell into. Each flush recomputes those windows from the deduplicated raw rows, with one `INSERT … SELECT SUM(revenue), COUNT(*) … ON CONFLICT DO UPDATE` per window size. A stored total is therefore always the full total of its raw rows: a late event adds to its window instead of replacing it, and a replayed batch changes nothing ([`consume_and_aggregate.py`](consumer/consume_and_aggregate.py)).
 
-**Z-score before append.** Each closed window is scored against the mean and population standard deviation of the previous (up to 20) windows for the same region and category. Only after scoring is it appended to the history, so a spike can't dilute its own baseline.
+**Offsets after the transaction.** `enable.auto.commit` is off. The raw insert, the window recompute and the scoring run in one Postgres transaction, and `consumer.commit()` runs only after it commits. A crash at any point replays at most the batch since the last commit (at-least-once), and the replay is idempotent. Window state no longer lives only in memory, so an open window survives a restart.
+
+**Z-score against earlier windows.** A window is scored once it has fully elapsed, against the mean and population standard deviation of the previous (up to 20) windows of the same region and category in the table. A spike can't dilute its own baseline, and the history survives restarts. A late event re-scores its window with the corrected total.
 
 **Alert de-duplication.** The cooldown key is `(region, category)` and leaves out the table name. When a spike shows up in both the 1-minute and 5-minute tables moments apart, only one alert goes out. A window is marked as alerted only if at least one channel actually delivered.
 
@@ -165,14 +175,13 @@ tests/                             37 unit tests
 
 Known gaps, listed so a reviewer doesn't have to find them:
 
-- **Delivery semantics:** the consumer uses `enable.auto.commit: True`. Offsets are committed on a timer, independently of the 15-second Postgres flush. A crash after an auto-commit but before the flush loses the buffered events, so buffered data is at-most-once, not at-least-once. Manual commits after `conn.commit()` protect the raw batch, but not windows that are still open in memory: after a crash those events are not replayed, so their KPI contributions are lost. A full fix needs durable window state, or rebuilding open windows from `raw_sales` on startup.
-- **Late events overwrite flushed windows:** if an event arrives for a window that was already flushed, the window is re-created with only that event. The upsert (`revenue = EXCLUDED.revenue`) then *replaces* the stored total. For example, a window holding 200.00 / 2 orders becomes 5.00 / 1 order. The same happens across a restart: on exit the consumer force-flushes partial windows, and after restart the next event for that window replaces the stored total. An allowed-lateness grace period only helps while the process runs; restarts need additive upserts keyed on event IDs (or recomputing the window from `raw_sales`).
-- **Processing-time windows:** windows close by the consumer's wall clock, not an event-time watermark. A backlog (for example after a restart) is therefore cut into several partial flushes.
-- **Single consumer:** window state and alert cooldowns live in process memory. Running several replicas needs partitioning by `region` or `store_id` and shared cooldown state (Redis or a Postgres table).
+- **Processing-time windows:** a window is scored once the consumer's wall clock passes its end, not by an event-time watermark. While a backlog is replayed (for example after a restart), an old window can be scored on part of its events and re-scored as the rest arrive, so an alert can fire on a partial total. Stored totals are always exact.
+- **Scoring after a crash:** which windows still wait to be scored is kept in memory. A window whose events were all stored, but which had not ended when the consumer crashed, keeps its correct total but is not scored unless another event for it arrives.
+- **Open windows are visible:** the current window is stored with its running totals, so a Power BI measure over `sales_kpis_*` that should only see complete windows needs `window_start + interval '1 minute' <= now()` (or `'5 minutes'`).
+- **Single consumer:** alert cooldowns live in process memory. Running several replicas needs partitioning by `region` or `store_id` and shared cooldown state (Redis or a Postgres table).
 - **Kubernetes:** manifests only, each service a single replica with `imagePullPolicy: Never`. They aren't schema-validated (e.g. `kubeconform`) or exercised in CI.
-- **Host access to Kafka:** `PLAINTEXT_HOST://localhost:29092` is advertised, but `docker-compose.yml` only publishes port 9092. Running the producer or consumer from the host against the Compose broker needs a `29092:29092` port mapping.
 - **Dashboard reproducibility:** the Power BI `.pbix` file isn't committed; only the connection steps and the screenshot are.
-- **Next:** manual offset commits plus a Compose-based integration job in CI; Kafka transactions for exactly-once; daily partitioning of `raw_sales` once volume warrants it ([`db/init.sql`](db/init.sql) notes the migration path).
+- **Next:** a Compose-based end-to-end job in CI (with Kafka); daily partitioning of `raw_sales` once volume warrants it ([`db/init.sql`](db/init.sql) notes the migration path).
 
 ## License
 
