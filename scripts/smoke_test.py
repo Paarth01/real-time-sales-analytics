@@ -83,8 +83,8 @@ def check_kpis_populated(conn) -> bool:
         row_count, min_orders, min_revenue = cur.fetchone()
     if row_count == 0:
         print(f"  {CROSS_MARK} no sales_kpis_1min rows in the last 10 minutes. "
-              f"Windows flush every ~15s but only once fully elapsed -- "
-              f"give it another minute and rerun, or check consumer logs.")
+              f"Windows are written every ~15s -- give it a minute and rerun, "
+              f"or check consumer logs.")
         return False
     if min_orders is not None and min_orders <= 0:
         print(f"  {CROSS_MARK} found a window with orders <= 0, aggregation bug")

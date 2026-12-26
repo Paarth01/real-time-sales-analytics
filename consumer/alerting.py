@@ -46,9 +46,8 @@ SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "true").lower() == "true"
 ALERT_COOLDOWN_SECONDS = int(os.environ.get("ALERT_COOLDOWN_SECONDS", "300"))
 
 # In-memory last-alerted timestamp per (region, category). Module-level and
-# per-process, same tradeoff as the WindowAggregator's own state -- fine at
-# this pipeline's single-consumer scale, would need a shared store (Redis,
-# a Postgres table) behind multiple consumer replicas.
+# per-process -- fine at this pipeline's single-consumer scale, would need a
+# shared store (Redis, a Postgres table) behind multiple consumer replicas.
 _last_alerted: dict[tuple, float] = {}
 
 

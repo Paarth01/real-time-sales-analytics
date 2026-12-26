@@ -1,11 +1,13 @@
 from datetime import datetime, timedelta, timezone
 
+import consume_and_aggregate as consumer_module
 import pytest
 from consume_and_aggregate import (
     ValidationError,
-    WindowAggregator,
+    WindowTracker,
     floor_to_window,
     validate_event,
+    zscore_flag,
 )
 
 VALID_RAW_EVENT = {
@@ -88,77 +90,98 @@ def test_floor_to_window_exact_boundary_is_stable():
     assert floored == ts
 
 
-# ---------- WindowAggregator ----------
+# ---------- WindowTracker ----------
 
-def _event(ts, region="West", category="Office Supplies", quantity=1, unit_price=10.0):
-    return {
-        "transaction_id": "x",
-        "ts": ts,
-        "store_id": 1,
-        "region": region,
-        "product_id": "p",
-        "category": category,
-        "quantity": quantity,
-        "unit_price": unit_price,
-        "payment_method": "cash",
-        "is_anomaly": False,
-    }
+def _event(ts, region="West", category="Office Supplies"):
+    return {"ts": ts, "region": region, "category": category}
 
 
-def test_aggregator_sums_revenue_and_orders_within_a_window():
-    agg = WindowAggregator(timedelta(minutes=1))
-    base = datetime(2026, 7, 15, 10, 0, 5, tzinfo=timezone.utc)
-    agg.add_event(_event(base, quantity=2, unit_price=10.0))          # revenue 20
-    agg.add_event(_event(base + timedelta(seconds=30), quantity=1, unit_price=5.0))  # revenue 5
-
-    # Force-complete the window by asking as-of a time well past it.
-    completed = agg.pop_completed_windows(base + timedelta(minutes=5))
-    assert len(completed) == 1
-    row = completed[0]
-    assert row["orders"] == 2
-    assert row["revenue"] == 25.0
-    assert row["avg_order_value"] == 12.5
+BASE = datetime(2026, 7, 15, 10, 0, 5, tzinfo=timezone.utc)
+W = datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
 
 
-def test_aggregator_separates_by_region_and_category():
-    agg = WindowAggregator(timedelta(minutes=1))
-    base = datetime(2026, 7, 15, 10, 0, 5, tzinfo=timezone.utc)
-    agg.add_event(_event(base, region="West", category="Technology", unit_price=100.0))
-    agg.add_event(_event(base, region="East", category="Technology", unit_price=50.0))
-
-    completed = agg.pop_completed_windows(base + timedelta(minutes=5))
-    assert len(completed) == 2
-    revenues = {(r["region"], r["category"]): r["revenue"] for r in completed}
-    assert revenues[("West", "Technology")] == 100.0
-    assert revenues[("East", "Technology")] == 50.0
+def test_tracker_collects_each_touched_window_once():
+    t = WindowTracker(timedelta(minutes=1))
+    t.add_event(_event(BASE))
+    t.add_event(_event(BASE + timedelta(seconds=30)))
+    t.add_event(_event(BASE, region="East"))
+    assert t.take_touched() == [(W, "East", "Office Supplies"), (W, "West", "Office Supplies")]
+    assert t.take_touched() == []  # handed over once per flush
 
 
-def test_aggregator_does_not_flush_in_progress_window():
-    agg = WindowAggregator(timedelta(minutes=1))
-    base = datetime(2026, 7, 15, 10, 0, 5, tzinfo=timezone.utc)
-    agg.add_event(_event(base))
-
-    # "now" is still inside the same window -> nothing should be completed yet.
-    completed = agg.pop_completed_windows(base + timedelta(seconds=10))
-    assert completed == []
+def test_tracker_ends_a_window_only_after_it_has_elapsed():
+    t = WindowTracker(timedelta(minutes=1))
+    t.add_event(_event(BASE))
+    assert t.take_ended(BASE + timedelta(seconds=10)) == []
+    assert t.take_ended(W + timedelta(minutes=1)) == [(W, "West", "Office Supplies")]
+    assert t.take_ended(W + timedelta(minutes=5)) == []  # scored once
 
 
-def test_aggregator_flags_anomalous_spike_via_zscore():
-    agg = WindowAggregator(timedelta(minutes=1))
-    start = datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc)
+def test_a_late_event_rescores_its_ended_window():
+    t = WindowTracker(timedelta(minutes=1))
+    t.add_event(_event(BASE))
+    t.take_ended(W + timedelta(minutes=2))
+    t.add_event(_event(BASE + timedelta(seconds=40)))  # late: its window already ended
+    assert t.take_touched() == [(W, "West", "Office Supplies")]
+    assert t.take_ended(W + timedelta(minutes=2)) == [(W, "West", "Office Supplies")]
 
-    # Feed several "normal" windows (~10 revenue) followed by one large spike,
-    # each window separated by a minute so they complete one at a time.
-    normal_revenues = [10.0, 11.0, 9.0, 10.0, 10.0]
-    for i, rev in enumerate(normal_revenues):
-        ts = start + timedelta(minutes=i, seconds=5)
-        agg.add_event(_event(ts, quantity=1, unit_price=rev))
-        agg.pop_completed_windows(ts + timedelta(minutes=2))
 
-    spike_ts = start + timedelta(minutes=len(normal_revenues), seconds=5)
-    agg.add_event(_event(spike_ts, quantity=1, unit_price=500.0))
-    completed = agg.pop_completed_windows(spike_ts + timedelta(minutes=2))
+# ---------- zscore_flag ----------
 
-    assert len(completed) == 1
-    assert completed[0]["is_anomalous"] is True
-    assert completed[0]["revenue_zscore"] > 2.5
+def test_zscore_flags_a_spike():
+    zscore, anomalous = zscore_flag(500.0, [10.0, 11.0, 9.0, 10.0, 10.0])
+    assert anomalous is True
+    assert zscore > 2.5
+
+
+def test_zscore_needs_three_windows_and_some_spread():
+    assert zscore_flag(500.0, [10.0, 11.0]) == (None, False)
+    assert zscore_flag(500.0, [10.0, 10.0, 10.0]) == (None, False)
+    assert zscore_flag(10.5, [10.0, 11.0, 9.0, 10.0])[1] is False
+
+
+# ---------- delivery semantics ----------
+
+def test_offsets_are_not_auto_committed(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(consumer_module, "DeserializingConsumer", lambda conf: seen.update(conf))
+    consumer_module.build_consumer()
+    assert seen["enable.auto.commit"] is False  # was True: a timer could commit unstored events
+
+
+class _Recorder:
+    def __init__(self, log, fail_on=None):
+        self.log, self.fail_on = log, fail_on
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def commit(self, **kwargs):
+        self.log.append("kafka_commit" if kwargs else "db_commit")
+
+
+def test_offsets_are_committed_only_after_the_db_transaction(monkeypatch):
+    log = []
+    monkeypatch.setattr(consumer_module, "write_raw_batch", lambda cur, events: log.append("raw"))
+    monkeypatch.setattr(consumer_module, "recompute_windows", lambda *a: log.append("windows"))
+    monkeypatch.setattr(consumer_module, "score_windows", lambda *a: [])
+    trackers = {"sales_kpis_1min": WindowTracker(timedelta(minutes=1))}
+    consumer_module.flush(_Recorder(log), _Recorder(log), [{}], trackers, BASE)
+    assert log == ["raw", "windows", "db_commit", "kafka_commit"]
+
+
+def test_no_offset_commit_when_the_db_write_fails(monkeypatch):
+    log = []
+
+    def boom(cur, events):
+        raise RuntimeError("db down")
+    monkeypatch.setattr(consumer_module, "write_raw_batch", boom)
+    with pytest.raises(RuntimeError):
+        consumer_module.flush(_Recorder(log), _Recorder(log), [{}], {}, BASE)
+    assert "kafka_commit" not in log  # the batch is replayed after the restart
