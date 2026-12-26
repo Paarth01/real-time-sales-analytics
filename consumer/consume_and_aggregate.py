@@ -141,7 +141,7 @@ def validate_event(event: dict) -> dict:
         if len(event[field]) > MAX_TEXT:
             raise ValidationError(f"field {field} is longer than {MAX_TEXT} characters")
     try:
-        uuid.UUID(event["transaction_id"])
+        transaction_id = str(uuid.UUID(event["transaction_id"]))  # canonical: Postgres rejects urn:uuid:... etc.
     except ValueError:
         raise ValidationError("transaction_id is not a UUID")
     if not -INT_MAX - 1 <= event["store_id"] <= INT_MAX:
@@ -170,9 +170,10 @@ def validate_event(event: dict) -> dict:
         raise ValidationError(f"timestamp year {ts.year} is out of range")
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
+    ts = ts.astimezone(timezone.utc)  # Postgres rejects offsets of 16 h or more, or with fractional seconds
 
     return {
-        "transaction_id": event["transaction_id"],
+        "transaction_id": transaction_id,
         "ts": ts,
         "store_id": int(event["store_id"]),
         "region": event["region"],
@@ -253,7 +254,12 @@ RECOMPUTE_SQL_TEMPLATE = """
         revenue = EXCLUDED.revenue,
         orders = EXCLUDED.orders,
         avg_order_value = EXCLUDED.avg_order_value,
-        updated_at = now();
+        updated_at = now()
+    WHERE ({table}.revenue, {table}.orders) IS DISTINCT FROM (EXCLUDED.revenue, EXCLUDED.orders);
+"""
+
+DELETE_WINDOW_SQL_TEMPLATE = """
+    DELETE FROM {table} WHERE window_start = %s AND region = %s AND category = %s;
 """
 
 WINDOW_ROW_SQL_TEMPLATE = """
@@ -268,8 +274,16 @@ HISTORY_SQL_TEMPLATE = """
 """
 
 SCORE_SQL_TEMPLATE = """
-    UPDATE {table} SET revenue_zscore = %s, is_anomalous = %s, scored_at = now()
-    WHERE window_start = %s AND region = %s AND category = %s;
+    UPDATE {table} SET revenue_zscore = %(z)s, is_anomalous = %(a)s, scored_at = now()
+    WHERE window_start = %(w)s AND region = %(r)s AND category = %(c)s
+      AND (scored_at IS NULL OR updated_at > scored_at
+           OR revenue_zscore IS DISTINCT FROM %(z)s::numeric OR is_anomalous IS DISTINCT FROM %(a)s);
+"""
+
+COLUMNS_PRESENT_SQL = """
+    SELECT count(*) FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name IN ('sales_kpis_1min', 'sales_kpis_5min')
+      AND column_name IN ('scored_at', 'pushed_at');
 """
 
 UNSCORED_SQL_TEMPLATE = """
@@ -283,11 +297,23 @@ UNSCORED_SQL_TEMPLATE = """
 MIGRATION_SQL = """-- Delivery state for sales_kpis_1min / sales_kpis_5min.
 -- scored_at: when the consumer last scored the window (NULL while it is open or was never scored).
 -- pushed_at: the scored_at value push_to_powerbi.py last delivered (NULL if never pushed).
--- The consumer also runs these idempotent statements at startup, so an existing database upgrades itself.
-ALTER TABLE sales_kpis_1min ADD COLUMN IF NOT EXISTS scored_at TIMESTAMPTZ;
-ALTER TABLE sales_kpis_1min ADD COLUMN IF NOT EXISTS pushed_at TIMESTAMPTZ;
-ALTER TABLE sales_kpis_5min ADD COLUMN IF NOT EXISTS scored_at TIMESTAMPTZ;
-ALTER TABLE sales_kpis_5min ADD COLUMN IF NOT EXISTS pushed_at TIMESTAMPTZ;
+-- Idempotent. The columns are added once; rows that already existed then are backfilled as scored
+-- and pushed (their windows were scored before this migration), so an upgrade re-scores, re-alerts
+-- and re-pushes nothing. The consumer runs this at startup only if a column is missing.
+DO $$
+DECLARE
+    t TEXT;
+    size INTERVAL;
+BEGIN
+    FOR t, size IN VALUES ('sales_kpis_1min', INTERVAL '1 minute'), ('sales_kpis_5min', INTERVAL '5 minutes') LOOP
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = t AND column_name = 'scored_at') THEN
+            EXECUTE format('ALTER TABLE %I ADD COLUMN scored_at TIMESTAMPTZ, ADD COLUMN pushed_at TIMESTAMPTZ', t);
+            EXECUTE format('UPDATE %I SET scored_at = updated_at, pushed_at = updated_at WHERE window_start + $1 <= now()', t)
+                USING size;
+        END IF;
+    END LOOP;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_kpis_1min_unpushed ON sales_kpis_1min (window_start, region, category)
     WHERE scored_at IS NOT NULL AND pushed_at IS DISTINCT FROM scored_at;
 """
@@ -334,7 +360,8 @@ def recompute_windows(cur, table: str, size: timedelta, keys: list[tuple]) -> No
 
 def score_window(cur, table: str, key: tuple):
     """Set the z-score and anomaly flag of an ended window, against the series' previous windows in
-    the table (so the history survives restarts). Returns the scored row, for alerting."""
+    the table (so the history survives restarts). Returns the scored row, for alerting, or None if
+    the window is gone or nothing about it changed since it was last scored."""
     window_start, region, category = key
     cur.execute(WINDOW_ROW_SQL_TEMPLATE.format(table=table), key)
     found = cur.fetchone()
@@ -343,12 +370,20 @@ def score_window(cur, table: str, key: tuple):
     revenue, orders, avg_order_value = float(found[0]), found[1], float(found[2])
     cur.execute(HISTORY_SQL_TEMPLATE.format(table=table), (region, category, window_start, ZSCORE_HISTORY))
     zscore, is_anomalous = zscore_flag(revenue, [float(h) for (h,) in cur.fetchall()])
-    cur.execute(SCORE_SQL_TEMPLATE.format(table=table), (zscore, is_anomalous, *key))
+    cur.execute(SCORE_SQL_TEMPLATE.format(table=table),
+                {"z": zscore, "a": is_anomalous, "w": window_start, "r": region, "c": category})
+    if cur.rowcount == 0:
+        return None  # already scored with these values (e.g. a replayed batch): no new version, no alert
     return {
         "window_start": window_start, "region": region, "category": category,
         "revenue": revenue, "orders": orders, "avg_order_value": avg_order_value,
         "revenue_zscore": zscore, "is_anomalous": is_anomalous,
     }
+
+
+def delete_window(cur, table: str, key: tuple) -> None:
+    cur.execute(DELETE_WINDOW_SQL_TEMPLATE.format(table=table), key)
+    log.error("removed %s window %s: its total doesn't fit the column", table, key)
 
 
 def score_windows(cur, table: str, keys: list[tuple]) -> list[dict]:
@@ -381,7 +416,10 @@ def _store(cur, raw_batch: list[dict], work: dict, salvage: bool) -> dict:
         if salvage:
             failed = {key for key in touched
                       if not _salvaged(cur, f"{table} window {key}", recompute_windows, table, tracker.size, [key])[0]}
-            # a window whose recompute was rejected still holds its old total: don't score or alert on it
+            # A window whose total Postgres can't store would keep a stale, wrong total: remove its row, so
+            # nothing scores, alerts on or publishes it now or after a restart (logged by _salvaged).
+            for key in failed:
+                _salvaged(cur, f"removal of {table} window {key}", delete_window, table, key)
             rows = [_salvaged(cur, f"scoring of {table} window {key}", score_window, table, key)[1]
                     for key in ended if key not in failed]
             scored[table] = [r for r in rows if r]
@@ -436,8 +474,13 @@ def flush(conn, consumer, raw_batch: list[dict], trackers: dict, now: datetime) 
 
 
 def migrate(conn) -> None:
+    """Apply MIGRATION_SQL if a column is missing. Checking the catalog first means a normal start takes
+    no table lock (ALTER TABLE would, even with IF NOT EXISTS) and needs no ownership of the tables."""
     with conn.cursor() as cur:
-        cur.execute(MIGRATION_SQL)
+        cur.execute(COLUMNS_PRESENT_SQL)
+        if cur.fetchone()[0] < 4:
+            cur.execute("SET LOCAL lock_timeout = '30s'")  # fail clearly rather than wait on a reader forever
+            cur.execute(MIGRATION_SQL)
     conn.commit()
 
 

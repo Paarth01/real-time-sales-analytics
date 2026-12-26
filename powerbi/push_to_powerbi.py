@@ -160,16 +160,36 @@ def push_rows(rows: list[dict]) -> None:
     log.info("pushed %d rows to Power BI streaming dataset", len(rows))
 
 
+LOCK_KEY = 728_401_337  # pg_try_advisory_lock key: one pusher at a time
+
+
 def run(once: bool):
     """Push every pending row (draining pages of BATCH), then, unless --once, poll again. A push that
-    fails is not marked, so the next poll or run retries it: delivery is at-least-once (a crash
-    between a push and its mark sends those rows again)."""
+    fails is not marked: --once exits with the error (so cron reports it), and continuous mode logs
+    it and retries on the next poll. Delivery is at-least-once (a crash between a push and its mark
+    sends those rows again)."""
     conn = connect_db()
+    # Autocommit: each poll ends its transaction, so an idle pusher holds no locks or snapshot (the
+    # consumer's startup migration, and every reader queued behind it, would otherwise wait on it).
+    conn.autocommit = True
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (LOCK_KEY,))
+        if not cur.fetchone()[0]:
+            log.warning("another push_to_powerbi is running; exiting so rows aren't pushed twice")
+            conn.close()
+            return
     while True:
         rows = fetch_pending_rows(conn)
         if rows:
-            push_rows(rows)
-            mark_pushed(conn, rows)
+            try:
+                push_rows(rows)
+            except requests.RequestException as e:
+                if once:
+                    raise
+                log.error("push failed, retrying on the next poll: %s", e)
+                rows = []
+            else:
+                mark_pushed(conn, rows)
         if len(rows) == BATCH:
             continue  # more pending: drain before waiting
         if once:

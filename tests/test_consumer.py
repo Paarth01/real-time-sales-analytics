@@ -186,6 +186,14 @@ def test_values_the_database_rejects_are_invalid(override):
         validate_event(make_event(**override))  # was accepted, then failed every flush
 
 
+def test_ids_and_timestamps_are_stored_canonically():
+    e = validate_event(make_event(transaction_id="urn:uuid:11111111-1111-1111-1111-111111111111",
+                                  timestamp="2026-07-15T10:00:30+16:30"))
+    assert e["transaction_id"] == "11111111-1111-1111-1111-111111111111"  # Postgres rejected the urn form
+    assert e["ts"].utcoffset() == timedelta(0)                             # ... and a +16:30 offset
+    assert e["ts"] == datetime(2026, 7, 14, 17, 30, 30, tzinfo=timezone.utc)
+
+
 @pytest.mark.parametrize("override", [
     {"unit_price": 99_999_999.994},                    # rounds to 99999999.99
     {"quantity": 4_859, "unit_price": 2_058_036.633459},  # stored price 2058036.63: revenue 9999999985.17

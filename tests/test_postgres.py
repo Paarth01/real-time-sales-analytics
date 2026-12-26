@@ -67,8 +67,8 @@ def trackers():
     return {f"sales_kpis_{n}": WindowTracker(size) for n, size in WINDOW_SIZES.items()}
 
 
-def ev(seconds, price, tid=None, region="West", category="Technology", quantity=1):
-    return {"transaction_id": tid or str(uuid.uuid4()), "ts": W + timedelta(seconds=seconds), "store_id": 1,
+def ev(seconds, price, tid=None, region="West", category="Technology", quantity=1, base=W):
+    return {"transaction_id": tid or str(uuid.uuid4()), "ts": base + timedelta(seconds=seconds), "store_id": 1,
             "region": region, "product_id": "p", "category": category, "quantity": quantity,
             "unit_price": price, "payment_method": "cash", "is_anomaly": False}
 
@@ -199,11 +199,16 @@ def test_the_largest_valid_values_are_stored(conn):
 def test_a_window_whose_recompute_is_rejected_is_not_scored_on_its_old_total(conn, monkeypatch):
     scored = []
     monkeypatch.setattr(alerting, "dispatch_alerts", lambda rows, table_name: scored.extend(rows))
-    run_batch(conn, [ev(5, 100.0)], trackers(), W + timedelta(seconds=30))  # stored open: 100.00
-    big = [ev(i % 50, 99_999_999.0, quantity=100) for i in range(101)]     # the total overflows
-    run_batch(conn, big, trackers(), W + timedelta(minutes=2))
-    assert window(conn)[:2] == (100, 1)                                # the rejected recompute kept 100.00 ...
-    assert not [r for r in scored if r["window_start"] == W and r["region"] == "West"]  # ... and isn't scored
+    ts = trackers()
+    run_batch(conn, [ev(5, 100.0)], ts, W + timedelta(seconds=30))     # stored open: 100.00
+    big = [ev(i % 50, 99_999_999.0, quantity=100) for i in range(101)]  # the total overflows
+    run_batch(conn, big, ts, W + timedelta(seconds=40))                 # rejected while still open
+    run_batch(conn, [], ts, W + timedelta(minutes=2))                   # the window ends
+    assert window(conn) is None  # the stale 100.00 used to be scored (z 142) and alerted after the end
+    restarted = trackers()
+    load_unscored(conn, restarted, W + timedelta(minutes=3))
+    flush(conn, FakeConsumer(), [], restarted, W + timedelta(minutes=3))
+    assert not [r for r in scored if r["window_start"] == W and r["region"] == "West"]
 
 
 def test_windows_scored_without_a_zscore_are_not_queued_again(conn):
@@ -213,18 +218,48 @@ def test_windows_scored_without_a_zscore_are_not_queued_again(conn):
     assert all(not t.unscored for t in restarted.values())  # was re-queued on every restart
 
 
-def test_the_consumer_adds_the_delivery_columns_to_an_older_database(conn):
-    from consume_and_aggregate import migrate
+def test_upgrading_an_older_database_rescores_and_repushes_nothing(conn, power_bi):
+    from consume_and_aggregate import floor_to_window, migrate
+    hour_ago = floor_to_window(datetime.now(timezone.utc) - timedelta(hours=1), timedelta(minutes=5))
+    run_batch(conn, [ev(5, 10.0, base=hour_ago)], trackers(), hour_ago + timedelta(minutes=10))  # scored before
     with conn.cursor() as cur:
         for table in ("sales_kpis_1min", "sales_kpis_5min"):
             cur.execute(f"ALTER TABLE {table} DROP COLUMN scored_at, DROP COLUMN pushed_at")
     conn.commit()
     migrate(conn)
     migrate(conn)  # idempotent
-    run_batch(conn, [ev(5, 10.0)], trackers(), W + timedelta(minutes=2))
-    with conn.cursor() as cur:
-        cur.execute("SELECT scored_at IS NOT NULL, pushed_at FROM sales_kpis_1min")
-        assert cur.fetchone() == (True, None)
+    restarted = trackers()
+    load_unscored(conn, restarted, datetime.now(timezone.utc))
+    assert all(not t.unscored for t in restarted.values())  # the last day used to be re-scored and re-alerted
+    assert power_bi() == []                                 # ... and re-pushed
+    run_batch(conn, [ev(70, 7.0, base=hour_ago)], trackers(), hour_ago + timedelta(minutes=10))  # new: as usual
+    assert [p[1:] for p in power_bi()] == [("West", 7.0)]
+
+
+def test_startup_takes_no_lock_when_the_columns_exist(conn, schema):
+    from consume_and_aggregate import migrate
+    reader = connect(schema)
+    try:
+        with reader.cursor() as cur:
+            cur.execute("SELECT count(*) FROM sales_kpis_1min")  # a long reader: holds its lock until commit
+        with conn.cursor() as cur:
+            cur.execute("SET lock_timeout = '2s'")
+        conn.commit()
+        migrate(conn)  # ALTER TABLE ... IF NOT EXISTS waited here (forever, without a lock timeout)
+    finally:
+        reader.close()
+
+
+def test_a_replayed_batch_is_not_a_new_version(conn, power_bi, monkeypatch):
+    alerts = []
+    monkeypatch.setattr(alerting, "dispatch_alerts", lambda rows, table_name: alerts.extend(rows))
+    batch = [ev(5, 10.0)]
+    run_batch(conn, batch, trackers(), W + timedelta(minutes=10))
+    assert power_bi() == [("10:00", "West", 10.0)]
+    first = len(alerts)
+    run_batch(conn, batch, trackers(), W + timedelta(minutes=10))  # redelivered after a crash
+    assert power_bi() == []          # was pushed again with identical values
+    assert len(alerts) == first      # and handed to alerting again
 
 
 @pytest.fixture
@@ -267,3 +302,63 @@ def test_power_bi_pushes_late_windows_and_corrections(conn, power_bi):
     run_batch(conn, [ev(5, 4.0, region="East")], ts, W + timedelta(minutes=3))  # late, sorts before West
     run_batch(conn, [ev(30, 5.0, region="West")], ts, W + timedelta(minutes=3))  # late: West is now 15.00
     assert sorted(power_bi()) == [("10:00", "East", 4.0), ("10:00", "West", 15.0)]  # East was never pushed
+
+
+def test_power_bi_holds_no_transaction_between_polls(conn, schema, monkeypatch):
+    import sys
+    sys.path.insert(0, os.path.join(ROOT, "powerbi"))
+    import push_to_powerbi as pb
+    pusher = connect(schema)
+    states = []
+
+    def check_then_stop(seconds):
+        with conn.cursor() as cur:
+            cur.execute("SELECT state FROM pg_stat_activity WHERE pid = %s", (pusher.get_backend_pid(),))
+            states.append(cur.fetchone()[0])
+        conn.commit()
+        raise KeyboardInterrupt
+    monkeypatch.setattr(pb, "connect_db", lambda: pusher)
+    monkeypatch.setattr(pb.time, "sleep", check_then_stop)
+    with pytest.raises(KeyboardInterrupt):
+        pb.run(once=False)
+    pusher.close()
+    assert states == ["idle"]  # was "idle in transaction": the consumer's startup waited on it forever
+
+
+def test_only_one_pusher_runs_at_a_time(conn, schema, power_bi):
+    run_batch(conn, [ev(5, 10.0)], trackers(), W + timedelta(minutes=10))
+    other = connect(schema)
+    try:
+        with other.cursor() as cur:
+            cur.execute("SELECT pg_advisory_lock(728401337)")  # another pusher is running
+        assert power_bi() == []  # overlapping runs used to push the same rows twice
+    finally:
+        other.close()
+    assert power_bi() == [("10:00", "West", 10.0)]
+
+
+def test_continuous_pushing_retries_a_failed_push(conn, schema, monkeypatch):
+    import sys
+
+    import requests
+    sys.path.insert(0, os.path.join(ROOT, "powerbi"))
+    import push_to_powerbi as pb
+    run_batch(conn, [ev(5, 10.0)], trackers(), W + timedelta(minutes=10))
+    pushed, calls, sleeps = [], [], []
+
+    def flaky_push(rows):
+        calls.append(len(rows))
+        if len(calls) == 1:
+            raise requests.HTTPError("503 Service Unavailable")
+        pushed.extend(r["region"] for r in rows)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(pb, "connect_db", lambda: connect(schema))
+    monkeypatch.setattr(pb, "push_rows", flaky_push)
+    monkeypatch.setattr(pb.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        pb.run(once=False)
+    assert pushed == ["West"]  # the pusher used to exit on the first failed push
