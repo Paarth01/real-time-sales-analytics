@@ -18,7 +18,9 @@ services:
       zookeeper:
         condition: service_healthy
     ports:
-      - "9092:9092"
+      # The host listener: it advertises localhost:29092. (Port 9092 advertises kafka:9092, which only
+      # resolves inside the Compose network, so publishing it gave host clients nothing usable.)
+      - "29092:29092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
