@@ -34,7 +34,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import psycopg2
 import psycopg2.extras
@@ -96,16 +96,21 @@ def connect_db():
     )
 
 
-def fetch_new_rows(conn, since: datetime) -> list[dict]:
+def fetch_new_rows(conn, since: tuple) -> list[dict]:
+    # Only windows that have ended and been scored: the consumer stores the current window with its
+    # running totals and scores a window at its first flush after the window ends (every 15 s), so
+    # 30 s after the end its row is final. Rows come in (window_start, region, category) order, and
+    # `since` is the last row pushed, so LIMIT never skips or repeats a row.
     sql = """
         SELECT window_start, region, category, revenue, orders, avg_order_value, is_anomalous
         FROM sales_kpis_1min
-        WHERE updated_at > %s
-        ORDER BY updated_at ASC
+        WHERE window_start + INTERVAL '1 minute' <= now() - INTERVAL '30 seconds'
+          AND (window_start, region, category) > (%s, %s, %s)
+        ORDER BY window_start, region, category
         LIMIT 500;
     """
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(sql, (since,))
+        cur.execute(sql, since)
         return cur.fetchall()
 
 
@@ -138,13 +143,14 @@ def push_rows(rows: list[dict]) -> None:
 
 def run(once: bool):
     conn = connect_db()
-    since = datetime.now(timezone.utc).replace(tzinfo=None)  # naive to match TIMESTAMPTZ comparisons via psycopg2
+    since = (datetime.now(timezone.utc) - timedelta(minutes=1), "", "")  # windows ending from now on
 
     while True:
         rows = fetch_new_rows(conn, since)
         if rows:
             push_rows(rows)
-            since = max(r["window_start"] for r in rows)
+            last = rows[-1]
+            since = (last["window_start"], last["region"], last["category"])
         if once:
             break
         time.sleep(POLL_INTERVAL_SECONDS)
