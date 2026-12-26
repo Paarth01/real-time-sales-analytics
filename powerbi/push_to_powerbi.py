@@ -26,7 +26,7 @@ Setup (one-time, in Power BI):
 
 Usage:
   python push_to_powerbi.py            # polls sales_kpis_1min continuously
-  python push_to_powerbi.py --once     # single poll-and-push, useful for testing/cron
+  python push_to_powerbi.py --once     # push everything pending once, useful for testing/cron
 """
 
 import argparse
@@ -34,7 +34,6 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
 
 import psycopg2
 import psycopg2.extras
@@ -96,22 +95,42 @@ def connect_db():
     )
 
 
-def fetch_new_rows(conn, since: tuple) -> list[dict]:
-    # Only windows that have ended and been scored: the consumer stores the current window with its
-    # running totals and scores a window at its first flush after the window ends (every 15 s), so
-    # 30 s after the end its row is final. Rows come in (window_start, region, category) order, and
-    # `since` is the last row pushed, so LIMIT never skips or repeats a row.
-    sql = """
-        SELECT window_start, region, category, revenue, orders, avg_order_value, is_anomalous
-        FROM sales_kpis_1min
-        WHERE window_start + INTERVAL '1 minute' <= now() - INTERVAL '30 seconds'
-          AND (window_start, region, category) > (%s, %s, %s)
-        ORDER BY window_start, region, category
-        LIMIT 500;
-    """
+BATCH = 500
+
+# Delivery state lives in the table (db/migrations/001_kpi_delivery_state.sql): the consumer sets
+# scored_at when it scores a window, and a row is pushed once per scored version (pushed_at =
+# scored_at). So an open or never-scored window is never pushed, a late window that appears behind
+# rows already pushed is still found, a re-scored window (a late event changed it) is pushed again
+# as a correction, and separate --once runs or restarts don't push the same version twice.
+PENDING_SQL = """
+    SELECT window_start, region, category, revenue, orders, avg_order_value, is_anomalous, scored_at
+    FROM sales_kpis_1min
+    WHERE scored_at IS NOT NULL AND pushed_at IS DISTINCT FROM scored_at
+    ORDER BY window_start, region, category
+    LIMIT %s;
+"""
+
+MARK_PUSHED_SQL = """
+    UPDATE sales_kpis_1min AS k SET pushed_at = v.scored_at
+    FROM (VALUES %s) AS v (window_start, region, category, scored_at)
+    WHERE k.window_start = v.window_start AND k.region = v.region AND k.category = v.category;
+"""
+
+
+def fetch_pending_rows(conn) -> list[dict]:
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(sql, since)
+        cur.execute(PENDING_SQL, (BATCH,))
         return cur.fetchall()
+
+
+def mark_pushed(conn, rows: list[dict]) -> None:
+    """Record the version each row was pushed at. If the consumer re-scored a row meanwhile, its
+    scored_at is newer than this, so it stays pending and the corrected values go out next poll."""
+    values = [(r["window_start"], r["region"], r["category"], r["scored_at"]) for r in rows]
+    with conn.cursor() as cur:
+        psycopg2.extras.execute_values(cur, MARK_PUSHED_SQL, values,
+                                       template="(%s::timestamptz, %s, %s, %s::timestamptz)")
+    conn.commit()
 
 
 def push_rows(rows: list[dict]) -> None:
@@ -141,24 +160,38 @@ def push_rows(rows: list[dict]) -> None:
     log.info("pushed %d rows to Power BI streaming dataset", len(rows))
 
 
-def initial_cursor(now: datetime) -> tuple:
-    """Start with the windows that became final during the last poll interval (a window is final 90 s
-    after it starts: it ends after 1 min, and is scored within 30 s). For --once under cron, each run
-    then pushes what became final since the previous run."""
-    return (now - timedelta(seconds=90 + POLL_INTERVAL_SECONDS), "", "")
+LOCK_KEY = 728_401_337  # pg_try_advisory_lock key: one pusher at a time
 
 
 def run(once: bool):
+    """Push every pending row (draining pages of BATCH), then, unless --once, poll again. A push that
+    fails is not marked: --once exits with the error (so cron reports it), and continuous mode logs
+    it and retries on the next poll. Delivery is at-least-once (a crash between a push and its mark
+    sends those rows again)."""
     conn = connect_db()
-    conn.autocommit = True  # each poll its own transaction, so now() moves on between polls
-    since = initial_cursor(datetime.now(timezone.utc))
-
+    # Autocommit: each poll ends its transaction, so an idle pusher holds no locks or snapshot (the
+    # consumer's startup migration, and every reader queued behind it, would otherwise wait on it).
+    conn.autocommit = True
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (LOCK_KEY,))
+        if not cur.fetchone()[0]:
+            log.warning("another push_to_powerbi is running; exiting so rows aren't pushed twice")
+            conn.close()
+            return
     while True:
-        rows = fetch_new_rows(conn, since)
+        rows = fetch_pending_rows(conn)
         if rows:
-            push_rows(rows)
-            last = rows[-1]
-            since = (last["window_start"], last["region"], last["category"])
+            try:
+                push_rows(rows)
+            except requests.RequestException as e:
+                if once:
+                    raise
+                log.error("push failed, retrying on the next poll: %s", e)
+                rows = []
+            else:
+                mark_pushed(conn, rows)
+        if len(rows) == BATCH:
+            continue  # more pending: drain before waiting
         if once:
             break
         time.sleep(POLL_INTERVAL_SECONDS)
@@ -168,7 +201,7 @@ def run(once: bool):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--once", action="store_true", help="single poll-and-push instead of looping")
+    parser.add_argument("--once", action="store_true", help="push everything pending once instead of looping")
     args = parser.parse_args()
     try:
         run(once=args.once)

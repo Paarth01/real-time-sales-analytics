@@ -29,6 +29,8 @@ erDiagram
         NUMERIC revenue_zscore
         BOOLEAN is_anomalous
         TIMESTAMPTZ updated_at
+        TIMESTAMPTZ scored_at
+        TIMESTAMPTZ pushed_at
     }
 
     sales_kpis_5min {
@@ -41,6 +43,8 @@ erDiagram
         NUMERIC revenue_zscore
         BOOLEAN is_anomalous
         TIMESTAMPTZ updated_at
+        TIMESTAMPTZ scored_at
+        TIMESTAMPTZ pushed_at
     }
 
     raw_sales ||--o{ sales_kpis_1min : "aggregated into (region, category, 1-min tumbling window)"
