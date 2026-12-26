@@ -31,18 +31,24 @@ connectivity -- see tests/test_consumer.py.
 """
 
 import logging
+import math
 import os
+import signal
 import statistics
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import alerting
 import psycopg2
 import psycopg2.extras
+import requests
 from confluent_kafka import DeserializingConsumer, KafkaError, KafkaException
+from confluent_kafka.error import ConsumeError, KeyDeserializationError, ValueDeserializationError
 from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
+from confluent_kafka.schema_registry.error import SchemaRegistryError
 from confluent_kafka.serialization import StringDeserializer
 
 logging.basicConfig(
@@ -98,6 +104,15 @@ WINDOW_SIZES = {
 ZSCORE_HISTORY = 20        # previous windows of a (region, category) series a z-score compares against
 ZSCORE_ANOMALY_THRESHOLD = 2.5
 FLUSH_INTERVAL_SECONDS = 15  # how often the batch is stored, windows recomputed and offsets committed
+UNSCORED_LOOKBACK = timedelta(days=1)  # on startup, score ended windows this recent that were never scored
+
+# Limits of the columns in db/init.sql. An event Postgres would reject must be rejected here: offsets
+# are committed only after the batch is stored, so a value the database refuses would stall the
+# consumer on that batch for good.
+INT_MAX = 2**31 - 1                # INTEGER
+MAX_UNIT_PRICE = 99_999_999.99     # unit_price NUMERIC(10, 2)
+MAX_REVENUE = 9_999_999_999.99     # revenue NUMERIC(12, 2) = quantity * unit_price
+ZSCORE_LIMIT = 9999.9999           # revenue_zscore NUMERIC(8, 4)
 
 
 class ValidationError(Exception):
@@ -115,10 +130,25 @@ def validate_event(event: dict) -> dict:
         if not isinstance(event[field], expected_type):
             raise ValidationError(f"field {field} has wrong type: {type(event[field])}")
 
-    if event["quantity"] <= 0:
+    for field in ("transaction_id", "region", "product_id", "category", "payment_method"):
+        if "\x00" in event[field]:
+            raise ValidationError(f"field {field} contains a NUL character")
+    try:
+        uuid.UUID(event["transaction_id"])
+    except ValueError:
+        raise ValidationError("transaction_id is not a UUID")
+    if not -INT_MAX - 1 <= event["store_id"] <= INT_MAX:
+        raise ValidationError("store_id is out of range")
+    if not (math.isfinite(event["quantity"]) and math.isfinite(event["unit_price"])):
+        raise ValidationError("quantity and unit_price must be finite")
+    if int(event["quantity"]) <= 0:
         raise ValidationError("quantity must be > 0")
+    if int(event["quantity"]) > INT_MAX:
+        raise ValidationError("quantity is out of range")
     if event["unit_price"] < 0:
         raise ValidationError("unit_price must be >= 0")
+    if event["unit_price"] > MAX_UNIT_PRICE or int(event["quantity"]) * event["unit_price"] > MAX_REVENUE:
+        raise ValidationError("unit_price or revenue is too large to store")
 
     try:
         ts = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
@@ -167,15 +197,15 @@ class WindowTracker:
         self.touched.add(key)
         self.unscored.add(key)  # a late event re-scores an ended window with its corrected total
 
-    def take_touched(self) -> list[tuple]:
-        keys, self.touched = sorted(self.touched), set()
-        return keys
-
-    def take_ended(self, now: datetime) -> list[tuple]:
-        """Windows that have fully elapsed by `now`; they leave the unscored set."""
+    def due(self, now: datetime) -> tuple[list[tuple], list[tuple]]:
+        """(windows to recompute, ended windows to score) for one flush. They stay pending until
+        done() is called after the flush commits, so a failed or interrupted flush loses nothing."""
         ended = sorted(k for k in self.unscored if k[0] + self.size <= now)
+        return sorted(self.touched), ended
+
+    def done(self, touched: list[tuple], ended: list[tuple]) -> None:
+        self.touched.difference_update(touched)
         self.unscored.difference_update(ended)
-        return ended
 
 
 def zscore_flag(revenue: float, history: list[float]) -> tuple:
@@ -186,20 +216,25 @@ def zscore_flag(revenue: float, history: list[float]) -> tuple:
     if stdev == 0:
         return None, False
     zscore = round((revenue - statistics.mean(history)) / stdev, 4)
+    # clamped to what revenue_zscore NUMERIC(8, 4) holds; anything this far out is anomalous anyway
+    zscore = max(-ZSCORE_LIMIT, min(ZSCORE_LIMIT, zscore))
     return zscore, abs(zscore) >= ZSCORE_ANOMALY_THRESHOLD
 
 
 # The full total of each touched window, from the deduplicated raw rows: idempotent under replay,
-# and a late event adds to its window instead of replacing the stored total.
+# and a late event adds to its window instead of replacing the stored total. LATERAL makes it one
+# index range scan on raw_sales.ts per window instead of a scan of the whole table.
 RECOMPUTE_SQL_TEMPLATE = """
     INSERT INTO {table} (window_start, region, category, revenue, orders, avg_order_value, updated_at)
-    SELECT k.window_start, k.region, k.category, SUM(r.revenue), COUNT(*),
-           ROUND(SUM(r.revenue) / COUNT(*), 2), now()
+    SELECT k.window_start, k.region, k.category, w.revenue, w.orders, ROUND(w.revenue / w.orders, 2), now()
     FROM (VALUES %s) AS k (window_start, region, category)
-    JOIN raw_sales r
-      ON r.region = k.region AND r.category = k.category
-     AND r.ts >= k.window_start AND r.ts < k.window_start + INTERVAL '{seconds} seconds'
-    GROUP BY k.window_start, k.region, k.category
+    CROSS JOIN LATERAL (
+        SELECT SUM(r.revenue) AS revenue, COUNT(*) AS orders
+        FROM raw_sales r
+        WHERE r.ts >= k.window_start AND r.ts < k.window_start + INTERVAL '{seconds} seconds'
+          AND r.region = k.region AND r.category = k.category
+    ) w
+    WHERE w.orders > 0
     ON CONFLICT (window_start, region, category) DO UPDATE SET
         revenue = EXCLUDED.revenue,
         orders = EXCLUDED.orders,
@@ -223,12 +258,21 @@ SCORE_SQL_TEMPLATE = """
     WHERE window_start = %s AND region = %s AND category = %s;
 """
 
+UNSCORED_SQL_TEMPLATE = """
+    SELECT window_start, region, category FROM {table}
+    WHERE revenue_zscore IS NULL AND window_start > %s;
+"""
+
 INSERT_RAW_SQL = """
     INSERT INTO raw_sales (transaction_id, ts, store_id, region, product_id,
                             category, quantity, unit_price, payment_method, is_anomaly)
     VALUES %s
     ON CONFLICT (transaction_id) DO NOTHING;
 """
+
+# Errors that come from the data, not from the database being unavailable: retrying the same batch
+# would fail the same way forever.
+REJECTED = (psycopg2.DataError, psycopg2.IntegrityError, ValueError)
 
 
 def connect_db():
@@ -259,25 +303,60 @@ def recompute_windows(cur, table: str, size: timedelta, keys: list[tuple]) -> No
     psycopg2.extras.execute_values(cur, sql, keys, template="(%s::timestamptz, %s, %s)")
 
 
+def score_window(cur, table: str, key: tuple):
+    """Set the z-score and anomaly flag of an ended window, against the series' previous windows in
+    the table (so the history survives restarts). Returns the scored row, for alerting."""
+    window_start, region, category = key
+    cur.execute(WINDOW_ROW_SQL_TEMPLATE.format(table=table), key)
+    found = cur.fetchone()
+    if found is None:
+        return None
+    revenue, orders, avg_order_value = float(found[0]), found[1], float(found[2])
+    cur.execute(HISTORY_SQL_TEMPLATE.format(table=table), (region, category, window_start, ZSCORE_HISTORY))
+    zscore, is_anomalous = zscore_flag(revenue, [float(h) for (h,) in cur.fetchall()])
+    cur.execute(SCORE_SQL_TEMPLATE.format(table=table), (zscore, is_anomalous, *key))
+    return {
+        "window_start": window_start, "region": region, "category": category,
+        "revenue": revenue, "orders": orders, "avg_order_value": avg_order_value,
+        "revenue_zscore": zscore, "is_anomalous": is_anomalous,
+    }
+
+
 def score_windows(cur, table: str, keys: list[tuple]) -> list[dict]:
-    """Set the z-score and anomaly flag of ended windows, against the series' previous windows in
-    the table (so the history survives restarts). Returns the scored rows, for alerting."""
-    rows = []
-    for window_start, region, category in keys:
-        cur.execute(WINDOW_ROW_SQL_TEMPLATE.format(table=table), (window_start, region, category))
-        found = cur.fetchone()
-        if found is None:
-            continue
-        revenue, orders, avg_order_value = float(found[0]), found[1], float(found[2])
-        cur.execute(HISTORY_SQL_TEMPLATE.format(table=table), (region, category, window_start, ZSCORE_HISTORY))
-        zscore, is_anomalous = zscore_flag(revenue, [float(h) for (h,) in cur.fetchall()])
-        cur.execute(SCORE_SQL_TEMPLATE.format(table=table), (zscore, is_anomalous, window_start, region, category))
-        rows.append({
-            "window_start": window_start, "region": region, "category": category,
-            "revenue": revenue, "orders": orders, "avg_order_value": avg_order_value,
-            "revenue_zscore": zscore, "is_anomalous": is_anomalous,
-        })
-    return rows
+    return [row for row in (score_window(cur, table, k) for k in keys) if row]
+
+
+def _salvaged(cur, what: str, step, *args):
+    """Run one step in its own savepoint; if Postgres rejects its data, log it and skip just it."""
+    cur.execute("SAVEPOINT item")
+    try:
+        result = step(cur, *args)
+    except REJECTED as e:
+        cur.execute("ROLLBACK TO SAVEPOINT item")
+        log.error("skipping %s, which PostgreSQL rejects: %s", what, e)
+        return None
+    cur.execute("RELEASE SAVEPOINT item")
+    return result
+
+
+def _store(cur, raw_batch: list[dict], work: dict, salvage: bool) -> dict:
+    """The body of a flush. With salvage=True every event, window and score gets its own savepoint."""
+    scored = {}
+    if salvage:
+        for e in raw_batch:
+            _salvaged(cur, f"event {e['transaction_id']}", write_raw_batch, [e])
+    else:
+        write_raw_batch(cur, raw_batch)
+    for table, (tracker, touched, ended) in work.items():
+        if salvage:
+            for key in touched:
+                _salvaged(cur, f"{table} window {key}", recompute_windows, table, tracker.size, [key])
+            rows = [_salvaged(cur, f"scoring of {table} window {key}", score_window, table, key) for key in ended]
+            scored[table] = [r for r in rows if r]
+        else:
+            recompute_windows(cur, table, tracker.size, touched)
+            scored[table] = score_windows(cur, table, ended)
+    return scored
 
 
 def commit_offsets(consumer) -> None:
@@ -295,14 +374,23 @@ def flush(conn, consumer, raw_batch: list[dict], trackers: dict, now: datetime) 
     One Postgres transaction: store the raw batch, recompute every window it touched from
     raw_sales, and score the windows that have ended. Only then commit the Kafka offsets, so a
     crash before that point replays the batch -- and the replay changes nothing already stored.
+
+    If Postgres rejects some of the data, the transaction is retried item by item and only the
+    rejected items are skipped (and logged); otherwise the same batch would fail on every restart.
     """
-    scored = {}
-    with conn.cursor() as cur:
-        write_raw_batch(cur, raw_batch)
-        for table, tracker in trackers.items():
-            recompute_windows(cur, table, tracker.size, tracker.take_touched())
-            scored[table] = score_windows(cur, table, tracker.take_ended(now))
-    conn.commit()
+    work = {table: (t, *t.due(now)) for table, t in trackers.items()}
+    try:
+        with conn.cursor() as cur:
+            scored = _store(cur, raw_batch, work, salvage=False)
+        conn.commit()
+    except REJECTED as e:
+        conn.rollback()
+        log.error("PostgreSQL rejected part of the batch (%s); retrying it item by item", e)
+        with conn.cursor() as cur:
+            scored = _store(cur, raw_batch, work, salvage=True)
+        conn.commit()
+    for tracker, touched, ended in work.values():
+        tracker.done(touched, ended)
     commit_offsets(consumer)
 
     for table, rows in scored.items():
@@ -313,6 +401,24 @@ def flush(conn, consumer, raw_batch: list[dict], trackers: dict, now: datetime) 
                     r["window_start"], r["region"], r["category"], r["revenue"], r["revenue_zscore"],
                 )
         alerting.dispatch_alerts(rows, table_name=table)
+
+
+def load_unscored(conn, trackers: dict, now: datetime) -> None:
+    """Queue recent windows that were never scored (they were still open when the consumer last
+    stopped); the first flush scores the ones that have ended."""
+    with conn.cursor() as cur:
+        for table, tracker in trackers.items():
+            cur.execute(UNSCORED_SQL_TEMPLATE.format(table=table), (now - UNSCORED_LOOKBACK,))
+            tracker.unscored.update(tuple(row) for row in cur.fetchall())
+    conn.rollback()  # read-only
+
+
+def is_transient(exc: Exception) -> bool:
+    """A deserialisation failure that says nothing about the message itself (the Schema Registry is
+    down or erroring): the message must be replayed later, not skipped."""
+    if isinstance(exc, requests.RequestException):
+        return True
+    return isinstance(exc, SchemaRegistryError) and not 400 <= exc.http_status_code < 500
 
 
 def wait_for_db(max_attempts: int = 20, delay: float = 3.0):
@@ -356,43 +462,49 @@ def run():
     consumer.subscribe([KAFKA_TOPIC])
 
     trackers = {f"sales_kpis_{name}": WindowTracker(size) for name, size in WINDOW_SIZES.items()}
+    load_unscored(conn, trackers, datetime.now(timezone.utc))
 
     raw_batch: list[dict] = []
     last_flush = time.time()
     processed, invalid = 0, 0
+
+    # SIGINT (Ctrl-C) and SIGTERM (docker stop) only ask the loop to stop. Raising KeyboardInterrupt
+    # could drop a message poll() had just returned (its offset already stored) or cut a flush short.
+    stop_requested: list[int] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda signum, frame: stop_requested.append(signum))
 
     log.info(
         "consumer started: topic=%s group=%s schema_registry=%s",
         KAFKA_TOPIC, KAFKA_CONSUMER_GROUP, SCHEMA_REGISTRY_URL,
     )
 
-    running = True
     try:
-        while running:
+        while not stop_requested:
             try:
                 msg = consumer.poll(timeout=1.0)
-            except Exception as e:
-                # SerializationError and friends: a message on the topic didn't match
-                # the registered schema. Log and skip rather than crashing the loop.
+            except (ValueDeserializationError, KeyDeserializationError) as e:
+                if is_transient(e.exception):
+                    raise  # exit without committing: the message is replayed once the registry is back
+                # The message doesn't match the registered schema. Skip it (its offset is committed
+                # with the next flush) rather than crashing on it forever.
                 invalid += 1
-                log.warning("dropping unparseable message: %s", e)
+                log.warning("dropping undecodable message: %s", e)
+                continue
+            except ConsumeError as e:
+                log.error("kafka error: %s", e)
                 continue
 
             if msg is not None:
-                if msg.error():
-                    if msg.error().code() != KafkaError._PARTITION_EOF:
-                        log.error("kafka error: %s", msg.error())
-                else:
-                    try:
-                        raw_event = msg.value()  # already a dict, deserialized by AvroDeserializer
-                        event = validate_event(raw_event)
-                        raw_batch.append(event)
-                        for tracker in trackers.values():
-                            tracker.add_event(event)
-                        processed += 1
-                    except ValidationError as e:
-                        invalid += 1
-                        log.warning("dropping invalid event: %s", e)
+                try:
+                    event = validate_event(msg.value())  # already a dict, deserialized by AvroDeserializer
+                    raw_batch.append(event)
+                    for tracker in trackers.values():
+                        tracker.add_event(event)
+                    processed += 1
+                except ValidationError as e:
+                    invalid += 1
+                    log.warning("dropping invalid event: %s", e)
 
             now = time.time()
             if now - last_flush >= FLUSH_INTERVAL_SECONDS:
@@ -401,10 +513,9 @@ def run():
                 last_flush = now
                 log.info("flush complete: processed=%d invalid=%d", processed, invalid)
 
-    except KeyboardInterrupt:
         log.info("shutdown requested")
-        # Store what is buffered. Windows still open keep their exact partial totals and are not
-        # scored; after a restart their remaining events score them.
+        # Store what is buffered. Windows still open keep their exact partial totals; the next
+        # start scores them once they have ended (load_unscored).
         flush(conn, consumer, raw_batch, trackers, datetime.now(timezone.utc))
     finally:
         consumer.close()

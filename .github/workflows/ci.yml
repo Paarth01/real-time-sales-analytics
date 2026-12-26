@@ -9,6 +9,7 @@ on:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:  # for tests/test_postgres.py (window recompute and offset-commit order)
         image: postgres:16-alpine
