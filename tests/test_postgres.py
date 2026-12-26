@@ -196,31 +196,74 @@ def test_the_largest_valid_values_are_stored(conn):
     assert window(conn)[:2] == (Decimal("9999999999.00"), 1)
 
 
-def test_power_bi_push_keeps_polling_with_a_moving_clock(conn, monkeypatch):
+def test_a_window_whose_recompute_is_rejected_is_not_scored_on_its_old_total(conn, monkeypatch):
+    scored = []
+    monkeypatch.setattr(alerting, "dispatch_alerts", lambda rows, table_name: scored.extend(rows))
+    run_batch(conn, [ev(5, 100.0)], trackers(), W + timedelta(seconds=30))  # stored open: 100.00
+    big = [ev(i % 50, 99_999_999.0, quantity=100) for i in range(101)]     # the total overflows
+    run_batch(conn, big, trackers(), W + timedelta(minutes=2))
+    assert window(conn)[:2] == (100, 1)                                # the rejected recompute kept 100.00 ...
+    assert not [r for r in scored if r["window_start"] == W and r["region"] == "West"]  # ... and isn't scored
+
+
+def test_windows_scored_without_a_zscore_are_not_queued_again(conn):
+    run_batch(conn, [ev(5, 10.0)], trackers(), W + timedelta(minutes=10))  # both ended; z-score None (no history)
+    restarted = trackers()
+    load_unscored(conn, restarted, W + timedelta(minutes=11))
+    assert all(not t.unscored for t in restarted.values())  # was re-queued on every restart
+
+
+def test_the_consumer_adds_the_delivery_columns_to_an_older_database(conn):
+    from consume_and_aggregate import migrate
+    with conn.cursor() as cur:
+        for table in ("sales_kpis_1min", "sales_kpis_5min"):
+            cur.execute(f"ALTER TABLE {table} DROP COLUMN scored_at, DROP COLUMN pushed_at")
+    conn.commit()
+    migrate(conn)
+    migrate(conn)  # idempotent
+    run_batch(conn, [ev(5, 10.0)], trackers(), W + timedelta(minutes=2))
+    with conn.cursor() as cur:
+        cur.execute("SELECT scored_at IS NOT NULL, pushed_at FROM sales_kpis_1min")
+        assert cur.fetchone() == (True, None)
+
+
+@pytest.fixture
+def power_bi(conn, monkeypatch):
+    """push_to_powerbi.run(once=True) against this schema; returns a function that runs it and
+    gives back the (window minute, region, revenue) rows it pushed."""
     import sys
-    import time
-    real_sleep = time.sleep  # pb.time is the time module itself: keep the real function
     sys.path.insert(0, os.path.join(ROOT, "powerbi"))
     import push_to_powerbi as pb
 
-    with conn.cursor() as cur:
-        cur.execute("SELECT now()")
-        t0 = cur.fetchone()[0]
-        for region, age in (("A-final", 100), ("B-final-in-a-moment", 89.5), ("C-open", 10)):
-            cur.execute("INSERT INTO sales_kpis_1min (window_start, region, category, revenue, orders, "
-                        "avg_order_value) VALUES (%s, %s, 'Tech', 1, 1, 1)", (t0 - timedelta(seconds=age), region))
-    conn.commit()
-    pushed, sleeps = [], []
+    pushed = []
+    schema_name = conn.get_dsn_parameters()["options"].split("=")[-1]
+    monkeypatch.setattr(pb, "connect_db", lambda: connect(schema_name))
+    monkeypatch.setattr(pb, "push_rows", lambda rows: pushed.extend(
+        (r["window_start"].astimezone(timezone.utc).strftime("%H:%M"), r["region"], float(r["revenue"]))
+        for r in rows))
 
-    def fake_sleep(seconds):
-        sleeps.append(seconds)
-        if len(sleeps) > 1:
-            raise KeyboardInterrupt  # stop after the second poll
-        real_sleep(1.5)  # B becomes final (90 s after its start) meanwhile
+    def once():
+        pushed.clear()
+        pb.run(once=True)
+        return list(pushed)
+    return once
 
-    monkeypatch.setattr(pb, "connect_db", lambda: connect(conn.get_dsn_parameters()["options"].split("=")[-1]))
-    monkeypatch.setattr(pb, "push_rows", lambda rows: pushed.extend(r["region"] for r in rows))
-    monkeypatch.setattr(pb.time, "sleep", fake_sleep)
-    with pytest.raises(KeyboardInterrupt):
-        pb.run(once=False)
-    assert pushed == ["A-final", "B-final-in-a-moment"]  # B was never pushed: now() stayed at the first poll
+
+def test_power_bi_pushes_only_scored_windows_and_each_version_once(conn, power_bi):
+    run_batch(conn, [ev(5, 10.0)], trackers(), W + timedelta(seconds=30))  # open: stored, not scored
+    assert power_bi() == []                     # an unscored window was pushed once it was old enough
+    run_batch(conn, [], {**trackers()}, W + timedelta(minutes=2))  # nothing new: still unscored
+    restarted = trackers()
+    load_unscored(conn, restarted, W + timedelta(minutes=2))
+    flush(conn, FakeConsumer(), [], restarted, W + timedelta(minutes=2))  # scored now
+    assert power_bi() == [("10:00", "West", 10.0)]
+    assert power_bi() == []                     # a second --once run used to push it again
+
+
+def test_power_bi_pushes_late_windows_and_corrections(conn, power_bi):
+    ts = trackers()
+    run_batch(conn, [ev(5, 10.0, region="West")], ts, W + timedelta(minutes=2))
+    assert power_bi() == [("10:00", "West", 10.0)]
+    run_batch(conn, [ev(5, 4.0, region="East")], ts, W + timedelta(minutes=3))  # late, sorts before West
+    run_batch(conn, [ev(30, 5.0, region="West")], ts, W + timedelta(minutes=3))  # late: West is now 15.00
+    assert sorted(power_bi()) == [("10:00", "East", 4.0), ("10:00", "West", 15.0)]  # East was never pushed

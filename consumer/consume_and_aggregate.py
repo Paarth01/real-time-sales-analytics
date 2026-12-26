@@ -39,7 +39,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 import alerting
 import psycopg2
@@ -153,7 +153,10 @@ def validate_event(event: dict) -> dict:
     if int(event["quantity"]) > INT_MAX:
         raise ValidationError("quantity is out of range")
     # the price as Postgres stores it: NUMERIC(10, 2) rounds the decimal text of the float half up
-    price = Decimal(repr(event["unit_price"])).quantize(CENT, ROUND_HALF_UP)
+    try:
+        price = Decimal(repr(event["unit_price"])).quantize(CENT, ROUND_HALF_UP)
+    except InvalidOperation:  # |price| >= 1e26 doesn't fit Decimal's 28 digits with 2 decimals
+        raise ValidationError("unit_price is too large to store")
     if price < 0:
         raise ValidationError("unit_price must be >= 0")
     if price > MAX_UNIT_PRICE or int(event["quantity"]) * price > MAX_REVENUE:
@@ -265,13 +268,28 @@ HISTORY_SQL_TEMPLATE = """
 """
 
 SCORE_SQL_TEMPLATE = """
-    UPDATE {table} SET revenue_zscore = %s, is_anomalous = %s
+    UPDATE {table} SET revenue_zscore = %s, is_anomalous = %s, scored_at = now()
     WHERE window_start = %s AND region = %s AND category = %s;
 """
 
 UNSCORED_SQL_TEMPLATE = """
     SELECT window_start, region, category FROM {table}
-    WHERE revenue_zscore IS NULL AND window_start > %s;
+    WHERE scored_at IS NULL AND window_start > %s;
+"""
+
+# db/migrations/001_kpi_delivery_state.sql (tests/test_consumer.py keeps the two identical). Run at
+# startup so a database created before these columns existed upgrades itself; every statement is
+# idempotent.
+MIGRATION_SQL = """-- Delivery state for sales_kpis_1min / sales_kpis_5min.
+-- scored_at: when the consumer last scored the window (NULL while it is open or was never scored).
+-- pushed_at: the scored_at value push_to_powerbi.py last delivered (NULL if never pushed).
+-- The consumer also runs these idempotent statements at startup, so an existing database upgrades itself.
+ALTER TABLE sales_kpis_1min ADD COLUMN IF NOT EXISTS scored_at TIMESTAMPTZ;
+ALTER TABLE sales_kpis_1min ADD COLUMN IF NOT EXISTS pushed_at TIMESTAMPTZ;
+ALTER TABLE sales_kpis_5min ADD COLUMN IF NOT EXISTS scored_at TIMESTAMPTZ;
+ALTER TABLE sales_kpis_5min ADD COLUMN IF NOT EXISTS pushed_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_kpis_1min_unpushed ON sales_kpis_1min (window_start, region, category)
+    WHERE scored_at IS NOT NULL AND pushed_at IS DISTINCT FROM scored_at;
 """
 
 INSERT_RAW_SQL = """
@@ -337,17 +355,18 @@ def score_windows(cur, table: str, keys: list[tuple]) -> list[dict]:
     return [row for row in (score_window(cur, table, k) for k in keys) if row]
 
 
-def _salvaged(cur, what: str, step, *args):
-    """Run one step in its own savepoint; if Postgres rejects its data, log it and skip just it."""
+def _salvaged(cur, what: str, step, *args) -> tuple:
+    """Run one step in its own savepoint; if Postgres rejects its data, log it and skip just it.
+    Returns (succeeded, result)."""
     cur.execute("SAVEPOINT item")
     try:
         result = step(cur, *args)
     except REJECTED as e:
         cur.execute("ROLLBACK TO SAVEPOINT item")
         log.error("skipping %s, which PostgreSQL rejects: %s", what, e)
-        return None
+        return False, None
     cur.execute("RELEASE SAVEPOINT item")
-    return result
+    return True, result
 
 
 def _store(cur, raw_batch: list[dict], work: dict, salvage: bool) -> dict:
@@ -360,9 +379,11 @@ def _store(cur, raw_batch: list[dict], work: dict, salvage: bool) -> dict:
         write_raw_batch(cur, raw_batch)
     for table, (tracker, touched, ended) in work.items():
         if salvage:
-            for key in touched:
-                _salvaged(cur, f"{table} window {key}", recompute_windows, table, tracker.size, [key])
-            rows = [_salvaged(cur, f"scoring of {table} window {key}", score_window, table, key) for key in ended]
+            failed = {key for key in touched
+                      if not _salvaged(cur, f"{table} window {key}", recompute_windows, table, tracker.size, [key])[0]}
+            # a window whose recompute was rejected still holds its old total: don't score or alert on it
+            rows = [_salvaged(cur, f"scoring of {table} window {key}", score_window, table, key)[1]
+                    for key in ended if key not in failed]
             scored[table] = [r for r in rows if r]
         else:
             recompute_windows(cur, table, tracker.size, touched)
@@ -412,6 +433,12 @@ def flush(conn, consumer, raw_batch: list[dict], trackers: dict, now: datetime) 
                     r["window_start"], r["region"], r["category"], r["revenue"], r["revenue_zscore"],
                 )
         alerting.dispatch_alerts(rows, table_name=table)
+
+
+def migrate(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(MIGRATION_SQL)
+    conn.commit()
 
 
 def load_unscored(conn, trackers: dict, now: datetime) -> None:
@@ -474,6 +501,7 @@ def run():
     consumer = build_consumer()
     consumer.subscribe([KAFKA_TOPIC])
 
+    migrate(conn)
     trackers = {f"sales_kpis_{name}": WindowTracker(size) for name, size in WINDOW_SIZES.items()}
     load_unscored(conn, trackers, datetime.now(timezone.utc))
 
@@ -483,10 +511,18 @@ def run():
 
     # SIGINT (Ctrl-C) and SIGTERM (docker stop) only ask the loop to stop. Raising KeyboardInterrupt
     # could drop a message poll() had just returned (its offset already stored) or cut a flush short.
+    # A second signal means something is stuck (e.g. a Schema Registry that accepted the connection
+    # but never answers): leave at once, without flushing or committing, so the batch is replayed.
     stop_requested: list[int] = []
+
+    def request_stop(signum, frame):
+        if stop_requested:
+            raise KeyboardInterrupt
+        stop_requested.append(signum)
+
     previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     for sig in previous_handlers:
-        signal.signal(sig, lambda signum, frame: stop_requested.append(signum))
+        signal.signal(sig, request_stop)
 
     log.info(
         "consumer started: topic=%s group=%s schema_registry=%s",
@@ -516,7 +552,7 @@ def run():
                     for tracker in trackers.values():
                         tracker.add_event(event)
                     processed += 1
-                except (ValidationError, OverflowError) as e:  # OverflowError: date arithmetic on the event
+                except (ValidationError, ArithmeticError) as e:  # a number the event can't hold: skip it
                     invalid += 1
                     log.warning("dropping invalid event: %s", e)
 

@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timedelta, timezone
 
 import consume_and_aggregate as consumer_module
@@ -177,6 +178,8 @@ def test_zscore_needs_three_windows_and_some_spread():
     {"timestamp": "0001-01-01T00:00:00+01:00"},
     {"unit_price": 99_999_999.995},           # rounds to 100000000.00 in NUMERIC(10, 2)
     {"quantity": 821_811, "unit_price": 12_168.247852},  # stored price 12168.25: revenue overflows
+    {"unit_price": 1e26},                     # too many digits to round: raised InvalidOperation
+    {"unit_price": -1e26},
 ])
 def test_values_the_database_rejects_are_invalid(override):
     with pytest.raises(ValidationError):
@@ -297,6 +300,7 @@ def _run(monkeypatch, script, log=None, flush_interval=3600):
     monkeypatch.setattr(consumer_module, "connect_db", lambda: _Recorder(log))
     monkeypatch.setattr(consumer_module, "build_consumer", lambda: consumer)
     monkeypatch.setattr(consumer_module, "load_unscored", lambda *a: None)
+    monkeypatch.setattr(consumer_module, "migrate", lambda conn: None)
     monkeypatch.setattr(consumer_module, "FLUSH_INTERVAL_SECONDS", flush_interval)
     monkeypatch.setattr(consumer_module, "write_raw_batch",
                         lambda cur, events: (stored.extend(e["transaction_id"] for e in events), log.append("raw")))
@@ -361,3 +365,24 @@ def test_run_restores_the_signal_handlers(monkeypatch):
     before = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
     _run(monkeypatch, [make_event()])
     assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before  # Ctrl-C works again
+
+
+def test_a_second_stop_signal_leaves_at_once_without_committing(monkeypatch):
+    import signal
+
+    def stuck_poll():  # e.g. a Schema Registry that accepted the connection but never answers
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
+        return make_event()
+    log = []
+    with pytest.raises(KeyboardInterrupt):
+        _run(monkeypatch, [stuck_poll], log)
+    assert "kafka_commit" not in log and "db_commit" not in log  # the batch is replayed
+
+
+def test_the_migration_file_is_what_the_consumer_runs():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "db", "migrations", "001_kpi_delivery_state.sql"), encoding="utf-8") as f:
+        assert f.read() == consumer_module.MIGRATION_SQL
+    with open(os.path.join(root, "db", "init.sql"), encoding="utf-8") as f:
+        assert consumer_module.MIGRATION_SQL.rstrip() in f.read()  # fresh databases get it too
