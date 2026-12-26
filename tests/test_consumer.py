@@ -1,11 +1,15 @@
 from datetime import datetime, timedelta, timezone
 
+import consume_and_aggregate as consumer_module
 import pytest
+import requests
 from consume_and_aggregate import (
     ValidationError,
-    WindowAggregator,
+    WindowTracker,
     floor_to_window,
+    is_transient,
     validate_event,
+    zscore_flag,
 )
 
 VALID_RAW_EVENT = {
@@ -88,77 +92,272 @@ def test_floor_to_window_exact_boundary_is_stable():
     assert floored == ts
 
 
-# ---------- WindowAggregator ----------
+# ---------- WindowTracker ----------
 
-def _event(ts, region="West", category="Office Supplies", quantity=1, unit_price=10.0):
-    return {
-        "transaction_id": "x",
-        "ts": ts,
-        "store_id": 1,
-        "region": region,
-        "product_id": "p",
-        "category": category,
-        "quantity": quantity,
-        "unit_price": unit_price,
-        "payment_method": "cash",
-        "is_anomaly": False,
-    }
+def _event(ts, region="West", category="Office Supplies"):
+    return {"ts": ts, "region": region, "category": category}
 
 
-def test_aggregator_sums_revenue_and_orders_within_a_window():
-    agg = WindowAggregator(timedelta(minutes=1))
-    base = datetime(2026, 7, 15, 10, 0, 5, tzinfo=timezone.utc)
-    agg.add_event(_event(base, quantity=2, unit_price=10.0))          # revenue 20
-    agg.add_event(_event(base + timedelta(seconds=30), quantity=1, unit_price=5.0))  # revenue 5
-
-    # Force-complete the window by asking as-of a time well past it.
-    completed = agg.pop_completed_windows(base + timedelta(minutes=5))
-    assert len(completed) == 1
-    row = completed[0]
-    assert row["orders"] == 2
-    assert row["revenue"] == 25.0
-    assert row["avg_order_value"] == 12.5
+BASE = datetime(2026, 7, 15, 10, 0, 5, tzinfo=timezone.utc)
+W = datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
 
 
-def test_aggregator_separates_by_region_and_category():
-    agg = WindowAggregator(timedelta(minutes=1))
-    base = datetime(2026, 7, 15, 10, 0, 5, tzinfo=timezone.utc)
-    agg.add_event(_event(base, region="West", category="Technology", unit_price=100.0))
-    agg.add_event(_event(base, region="East", category="Technology", unit_price=50.0))
-
-    completed = agg.pop_completed_windows(base + timedelta(minutes=5))
-    assert len(completed) == 2
-    revenues = {(r["region"], r["category"]): r["revenue"] for r in completed}
-    assert revenues[("West", "Technology")] == 100.0
-    assert revenues[("East", "Technology")] == 50.0
+KEY = (W, "West", "Office Supplies")
 
 
-def test_aggregator_does_not_flush_in_progress_window():
-    agg = WindowAggregator(timedelta(minutes=1))
-    base = datetime(2026, 7, 15, 10, 0, 5, tzinfo=timezone.utc)
-    agg.add_event(_event(base))
+def test_tracker_collects_each_touched_window_once():
+    t = WindowTracker(timedelta(minutes=1))
+    t.add_event(_event(BASE))
+    t.add_event(_event(BASE + timedelta(seconds=30)))
+    t.add_event(_event(BASE, region="East"))
+    touched, ended = t.due(BASE)
+    assert touched == [(W, "East", "Office Supplies"), KEY] and ended == []
+    t.done(touched, ended)
+    assert t.due(BASE) == ([], [])  # handed over once per flush
 
-    # "now" is still inside the same window -> nothing should be completed yet.
-    completed = agg.pop_completed_windows(base + timedelta(seconds=10))
-    assert completed == []
+
+def test_tracker_ends_a_window_only_after_it_has_elapsed():
+    t = WindowTracker(timedelta(minutes=1))
+    t.add_event(_event(BASE))
+    assert t.due(BASE + timedelta(seconds=10))[1] == []
+    touched, ended = t.due(W + timedelta(minutes=1))
+    assert ended == [KEY]
+    t.done(touched, ended)
+    assert t.due(W + timedelta(minutes=5)) == ([], [])  # scored once
 
 
-def test_aggregator_flags_anomalous_spike_via_zscore():
-    agg = WindowAggregator(timedelta(minutes=1))
-    start = datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc)
+def test_work_stays_pending_until_the_flush_commits():
+    t = WindowTracker(timedelta(minutes=1))
+    t.add_event(_event(BASE))
+    first = t.due(W + timedelta(minutes=2))
+    assert t.due(W + timedelta(minutes=2)) == first  # no done(): the failed flush is redone in full
 
-    # Feed several "normal" windows (~10 revenue) followed by one large spike,
-    # each window separated by a minute so they complete one at a time.
-    normal_revenues = [10.0, 11.0, 9.0, 10.0, 10.0]
-    for i, rev in enumerate(normal_revenues):
-        ts = start + timedelta(minutes=i, seconds=5)
-        agg.add_event(_event(ts, quantity=1, unit_price=rev))
-        agg.pop_completed_windows(ts + timedelta(minutes=2))
 
-    spike_ts = start + timedelta(minutes=len(normal_revenues), seconds=5)
-    agg.add_event(_event(spike_ts, quantity=1, unit_price=500.0))
-    completed = agg.pop_completed_windows(spike_ts + timedelta(minutes=2))
+def test_a_late_event_rescores_its_ended_window():
+    t = WindowTracker(timedelta(minutes=1))
+    t.add_event(_event(BASE))
+    t.done(*t.due(W + timedelta(minutes=2)))
+    t.add_event(_event(BASE + timedelta(seconds=40)))  # late: its window already ended
+    assert t.due(W + timedelta(minutes=2)) == ([KEY], [KEY])
 
-    assert len(completed) == 1
-    assert completed[0]["is_anomalous"] is True
-    assert completed[0]["revenue_zscore"] > 2.5
+
+# ---------- zscore_flag ----------
+
+def test_zscore_flags_a_spike():
+    zscore, anomalous = zscore_flag(500.0, [10.0, 11.0, 9.0, 10.0, 10.0])
+    assert anomalous is True
+    assert zscore > 2.5
+
+
+def test_zscore_is_clamped_to_the_column():
+    zscore, anomalous = zscore_flag(1e9, [10.0, 11.0, 9.0])
+    assert zscore == 9999.9999 and anomalous  # NUMERIC(8, 4): a bigger value made the flush fail forever
+
+
+def test_zscore_needs_three_windows_and_some_spread():
+    assert zscore_flag(500.0, [10.0, 11.0]) == (None, False)
+    assert zscore_flag(500.0, [10.0, 10.0, 10.0]) == (None, False)
+    assert zscore_flag(10.5, [10.0, 11.0, 9.0, 10.0])[1] is False
+
+
+# ---------- values PostgreSQL would reject ----------
+
+@pytest.mark.parametrize("override", [
+    {"transaction_id": "order-42"},           # raw_sales.transaction_id is a UUID
+    {"region": "We\x00st"},                  # Postgres text can't hold NUL
+    {"unit_price": float("inf")},
+    {"unit_price": float("nan")},
+    {"unit_price": 1e9},                      # NUMERIC(10, 2)
+    {"quantity": 100_000, "unit_price": 1e6}, # revenue NUMERIC(12, 2)
+    {"quantity": 2**31},                      # INTEGER
+    {"quantity": 0.5},                        # int() makes it 0, which the CHECK rejects
+    {"store_id": 2**31},
+    {"region": "W" * 201},                    # a 3000-character region overflowed a btree index entry
+    {"timestamp": "9999-12-31T23:59:59-01:00"},  # window arithmetic overflowed datetime
+    {"timestamp": "0001-01-01T00:00:00+01:00"},
+    {"unit_price": 99_999_999.995},           # rounds to 100000000.00 in NUMERIC(10, 2)
+    {"quantity": 821_811, "unit_price": 12_168.247852},  # stored price 12168.25: revenue overflows
+])
+def test_values_the_database_rejects_are_invalid(override):
+    with pytest.raises(ValidationError):
+        validate_event(make_event(**override))  # was accepted, then failed every flush
+
+
+@pytest.mark.parametrize("override", [
+    {"unit_price": 99_999_999.994},                    # rounds to 99999999.99
+    {"quantity": 4_859, "unit_price": 2_058_036.633459},  # stored price 2058036.63: revenue 9999999985.17
+    {"unit_price": 0.004},
+])
+def test_values_that_fit_after_rounding_are_valid(override):
+    validate_event(make_event(**override))  # Postgres rounds the price to cents before the revenue
+
+
+def test_registry_outages_are_transient_and_bad_data_is_not():
+    from confluent_kafka.schema_registry.error import SchemaRegistryError
+    from confluent_kafka.serialization import SerializationError
+    assert is_transient(requests.ConnectionError("registry down"))
+    assert is_transient(SchemaRegistryError(503, 50301, "unavailable"))
+    for status in (401, 403, 408, 429):  # auth, timeout, rate limit: the registry, not the message
+        assert is_transient(SchemaRegistryError(status, status * 100, "registry trouble"))
+    assert not is_transient(SchemaRegistryError(404, 40403, "schema not found"))
+    assert not is_transient(SchemaRegistryError(422, 42202, "invalid schema"))
+    assert not is_transient(SerializationError("Unexpected magic byte 7"))
+
+
+# ---------- delivery semantics ----------
+
+def test_offsets_are_not_auto_committed(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(consumer_module, "DeserializingConsumer", lambda conf: seen.update(conf))
+    consumer_module.build_consumer()
+    assert seen["enable.auto.commit"] is False  # was True: a timer could commit unstored events
+
+
+class _Recorder:
+    def __init__(self, log, fail_on=None):
+        self.log, self.fail_on = log, fail_on
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def commit(self, **kwargs):
+        self.log.append("kafka_commit" if kwargs else "db_commit")
+
+
+def test_offsets_are_committed_only_after_the_db_transaction(monkeypatch):
+    log = []
+    monkeypatch.setattr(consumer_module, "write_raw_batch", lambda cur, events: log.append("raw"))
+    monkeypatch.setattr(consumer_module, "recompute_windows", lambda *a: log.append("windows"))
+    monkeypatch.setattr(consumer_module, "score_windows", lambda *a: [])
+    trackers = {"sales_kpis_1min": WindowTracker(timedelta(minutes=1))}
+    consumer_module.flush(_Recorder(log), _Recorder(log), [{}], trackers, BASE)
+    assert log == ["raw", "windows", "db_commit", "kafka_commit"]
+
+
+def test_no_offset_commit_when_the_db_write_fails(monkeypatch):
+    log = []
+
+    def boom(cur, events):
+        raise RuntimeError("db down")
+    monkeypatch.setattr(consumer_module, "write_raw_batch", boom)
+    with pytest.raises(RuntimeError):
+        consumer_module.flush(_Recorder(log), _Recorder(log), [{}], {}, BASE)
+    assert "kafka_commit" not in log  # the batch is replayed after the restart
+
+
+# ---------- run() ----------
+
+class _Msg:
+    def __init__(self, value):
+        self._value = value
+
+    def value(self):
+        return self._value
+
+
+class _FakeConsumer:
+    """poll() hands out `script` items in order: a raw event dict, an exception to raise, or a
+    callable run first (to send a signal mid-poll). Records commits against the flushed rows."""
+
+    def __init__(self, script, log):
+        self.script, self.log = list(script), log
+
+    def subscribe(self, topics):
+        pass
+
+    def poll(self, timeout):
+        if not self.script:
+            import signal
+            signal.raise_signal(signal.SIGTERM)  # nothing left: stop the loop like `docker stop`
+            return None
+        item = self.script.pop(0)
+        if callable(item):
+            item = item()
+        if isinstance(item, Exception):
+            raise item
+        return _Msg(item)
+
+    def commit(self, asynchronous=True):
+        self.log.append("kafka_commit")
+
+    def close(self):
+        self.log.append("close")
+
+
+def _run(monkeypatch, script, log=None, flush_interval=3600):
+    log, stored = ([] if log is None else log), []
+    consumer = _FakeConsumer(script, log)
+    monkeypatch.setattr(consumer_module, "wait_for_db", lambda: None)
+    monkeypatch.setattr(consumer_module, "connect_db", lambda: _Recorder(log))
+    monkeypatch.setattr(consumer_module, "build_consumer", lambda: consumer)
+    monkeypatch.setattr(consumer_module, "load_unscored", lambda *a: None)
+    monkeypatch.setattr(consumer_module, "FLUSH_INTERVAL_SECONDS", flush_interval)
+    monkeypatch.setattr(consumer_module, "write_raw_batch",
+                        lambda cur, events: (stored.extend(e["transaction_id"] for e in events), log.append("raw")))
+    monkeypatch.setattr(consumer_module, "recompute_windows", lambda *a: None)
+    monkeypatch.setattr(consumer_module, "score_windows", lambda *a: [])
+    monkeypatch.setattr(_Recorder, "close", lambda self: None, raising=False)
+    consumer_module.run()
+    return log, stored
+
+
+def _ids(n):
+    return [f"{i:08d}-1111-1111-1111-111111111111" for i in range(n)]
+
+
+def test_run_stores_every_polled_event_before_committing(monkeypatch):
+    ids = _ids(3)
+    log, stored = _run(monkeypatch, [make_event(transaction_id=i) for i in ids])
+    assert stored == ids
+    assert log == ["raw", "db_commit", "kafka_commit", "close"]
+
+
+def test_a_stop_signal_mid_poll_keeps_the_message_in_hand(monkeypatch):
+    import signal
+    ids = _ids(2)
+
+    def second_message_with_signal():
+        signal.raise_signal(signal.SIGINT)  # Ctrl-C while poll() returns: its offset is already stored
+        return make_event(transaction_id=ids[1])
+    log, stored = _run(monkeypatch, [make_event(transaction_id=ids[0]), second_message_with_signal])
+    assert stored == ids  # was lost: KeyboardInterrupt dropped it and the shutdown commit skipped it
+    assert log.index("kafka_commit") > log.index("db_commit")
+
+
+def test_undecodable_messages_are_skipped(monkeypatch):
+    from confluent_kafka.error import ValueDeserializationError
+    from confluent_kafka.serialization import SerializationError
+    ids = _ids(2)
+    bad = ValueDeserializationError(exception=SerializationError("Unexpected magic byte 7"))
+    log, stored = _run(monkeypatch, [make_event(transaction_id=ids[0]), bad, make_event(transaction_id=ids[1])])
+    assert stored == ids and "kafka_commit" in log
+
+
+def test_a_registry_outage_stops_the_consumer_without_committing(monkeypatch):
+    from confluent_kafka.error import ValueDeserializationError
+    down = ValueDeserializationError(exception=requests.ConnectionError("registry down"))
+    log = []
+    with pytest.raises(ValueDeserializationError):
+        _run(monkeypatch, [make_event(), down], log)
+    assert "kafka_commit" not in log  # was skipped and committed: the event was lost
+
+
+def test_periodic_flushes_store_every_event_before_each_commit(monkeypatch):
+    ids = _ids(3)
+    log, stored = _run(monkeypatch, [make_event(transaction_id=i) for i in ids], flush_interval=0)
+    assert stored == ids
+    commits = [i for i, entry in enumerate(log) if entry == "kafka_commit"]
+    assert len(commits) >= 3 and all(log[i - 1] == "db_commit" for i in commits)
+
+
+def test_run_restores_the_signal_handlers(monkeypatch):
+    import signal
+    before = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+    _run(monkeypatch, [make_event()])
+    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before  # Ctrl-C works again
