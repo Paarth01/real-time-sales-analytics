@@ -47,7 +47,7 @@ erDiagram
     raw_sales ||--o{ sales_kpis_5min : "aggregated into (region, category, 5-min tumbling window)"
 ```
 
-Note: `sales_kpis_1min` / `sales_kpis_5min` aren't foreign-keyed to `raw_sales` in the DDL — the consumer recomputes them from `raw_sales` with a SQL aggregate (one `INSERT … SELECT SUM … ON CONFLICT DO UPDATE` per window size) for every window a batch touches, so the relationship above is derivational rather than a physical constraint. This is intentional: enforcing an FK would require the consumer to hold a reference to every contributing `transaction_id` per window, which the aggregator doesn't (and shouldn't) track.
+Note: `sales_kpis_1min` / `sales_kpis_5min` aren't foreign-keyed to `raw_sales` in the DDL — the consumer recomputes them from `raw_sales` with a SQL aggregate (`INSERT … SELECT … ON CONFLICT DO UPDATE` over the windows a batch touches), so the relationship above is derivational rather than a physical constraint. This is intentional: enforcing an FK would require the consumer to hold a reference to every contributing `transaction_id` per window, which the consumer doesn't (and shouldn't) track.
 
 ## Views
 
